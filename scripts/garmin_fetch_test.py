@@ -654,6 +654,11 @@ class LoginRejectedMarkerTest(unittest.TestCase):
     out of strategies, is the only trace a dead Garmin login leaves. Go counts
     these nights before asking the user to reconnect."""
 
+    def test_marker_has_the_prefix_go_parses(self):
+        # classifyError in internal/garmin/python.go parses this prefix; the
+        # rest of the line is free text.
+        self.assertTrue(gf.LOGIN_REJECTED_MARKER.startswith("LOGIN_REJECTED: "))
+
     def test_rejected_token_and_exhausted_fallback(self):
         self.assertIn(gf.LOGIN_REJECTED_MARKER,
                       _stderr_for(_FakeGarmin(401, EXHAUSTED)).splitlines())

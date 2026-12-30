@@ -1189,6 +1189,18 @@ func TestClassifyError_LoginRejected(t *testing.T) {
 			wantUnavailable: true,
 		},
 		{
+			name:            "marker ahead of the auth keywords",
+			stderr:          marker + "\nAuthentication failed (401 Unauthorized)",
+			wantRejected:    true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "marker ahead of the MFA keyword",
+			stderr:          marker + "\nError connecting to Garmin: MFA challenge",
+			wantRejected:    true,
+			wantUnavailable: true,
+		},
+		{
 			name:            "plain rate limit",
 			stderr:          "Error connecting to Garmin: Too many login attempts (429)",
 			wantUnavailable: true,

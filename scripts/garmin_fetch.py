@@ -272,6 +272,17 @@ def _is_optional_profile_error(exc):
 _API_ERROR_STATUS_RE = re.compile(r"API Error (\d{3})")
 
 
+def _exception_chain(exc):
+    """Yield exc and everything on its __cause__/__context__ chain, stopping
+    if the chain loops back on itself."""
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
 def _profile_error_status(exc):
     """Best-effort HTTP status behind a profile/settings failure.
 
@@ -279,14 +290,10 @@ def _profile_error_status(exc):
     "API Error <status>" marker. Returns None when no status can be recovered
     (e.g. the endpoint returned a non-dict rather than an HTTP error).
     """
-    seen = set()
-    current = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_chain(exc):
         match = _API_ERROR_STATUS_RE.search(str(current))
         if match:
             return int(match.group(1))
-        current = current.__cause__ or current.__context__
     return None
 
 
@@ -343,14 +350,10 @@ def _fallback_exhausted(exc):
     __cause__/__context__ chain. "All login strategies rate limited" is a
     different message and deliberately does not count.
     """
-    seen = set()
-    current = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if "all login strategies exhausted" in str(current).lower():
-            return True
-        current = current.__cause__ or current.__context__
-    return False
+    return any(
+        "all login strategies exhausted" in str(current).lower()
+        for current in _exception_chain(exc)
+    )
 
 
 class _ProfileState:
@@ -422,7 +425,10 @@ def _install_profile_tolerance(client, auth_error_cls):
 def _login_tolerating_profile(client, tokenstore, auth_error_cls):
     """Run client.login(tokenstore=...), tolerating non-fatal post-auth
     metadata failures (see _is_optional_profile_error). Token authentication
-    has already completed when those fire, so the client remains usable."""
+    has already completed when those fire, so the client remains usable.
+
+    Prints LOGIN_REJECTED_MARKER to stderr when login raises after the cached
+    token was refused and the fallback sign-in ran out of strategies."""
     state = _install_profile_tolerance(client, auth_error_cls)
     try:
         client.login(tokenstore=tokenstore)
