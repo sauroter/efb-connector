@@ -19,7 +19,7 @@ The issue leaves these open. Each has a default below; change them before work s
 | 1 | Separate Fly app `efb-nightly-sync`, not a second machine in `efb-connector` | In the same app, `make rotate-egress` could restart the wrong machine (it takes `machines[0]`), the headroom query would pick up the small machine's memory, and the scheduler would receive `ENCRYPTION_KEY`. |
 | 2 | Go command instead of the existing shell script | The re-kick logic becomes testable in the existing CI, and Fly and GitHub run the same code. |
 | 3 | Healthchecks.io, two checks: `nightly-sync` and `nightly-headroom` | With one check, a headroom failure would leave it "down", and a missed run the next night would send no new email. |
-| 4 | Period 1 day, grace 6 h | Covers the 3 h run cap plus 3 h of start drift. A missed night alerts about 30 h after the last success, inside the 3-day sync window. |
+| 4 | Period 1 day, grace 6 h | Covers the 3 h run cap plus 3 h of start drift. A missed night alerts about 30 h after the last success, inside the 3-day sync window. Adjust if Task 1 or the first week shows more drift. |
 | 5 | Accept Fly's inexact start time | GitHub was inexact too: with cron `0 0 * * *`, the last 12 runs started between 02:41 and 10:29 UTC and took 10–35 min. |
 | 6 | Update the scheduler with a script, not on every release | It changes rarely, and `fly deploy` on the main app does not touch it. |
 
@@ -32,7 +32,7 @@ The issue leaves these open. Each has a default below; change them before work s
 - Poll the public `BASE_URL`, never a `.internal` address. Only traffic through Fly's proxy wakes the app machine and keeps it awake.
 - Unreadable metrics warn and pass. They never raise an alert.
 - The repository is public. Ping URLs, `INTERNAL_SECRET` and `FLY_METRICS_TOKEN` must not appear in code, logs or error messages.
-- Ping bodies contain only counts and fixed text, never the server's `error` text, which may contain user data.
+- Ping bodies contain only counts and fixed text, never the server's `error` text, which may contain user data. For the same reason, do not log that text when `GITHUB_ACTIONS=true`, because those logs are public.
 - Remove the GitHub `schedule` trigger only after a Fly-driven run has completed.
 
 ## Review Focus
@@ -85,6 +85,8 @@ fly machine update <id> -a efb-sched-spike --env X=1 --skip-start --yes
 | Does an exit code of 1 cause a restart? | No, one log line per cycle |
 | Does `--skip-start` avoid a run? | No log line at update time |
 | Does the schedule survive the update? | Later runs still happen, with `probe=two` |
+| When do runs fire relative to creation? | Any; if they follow the creation time, Task 7 creates the machine at the wanted hour |
+| Does the update shift the cycle? | Any; if it does, run the deploy script only at the wanted hour |
 
 If secrets or the schedule fail, use the fallback. If only the update misbehaves, make Task 5's script destroy and recreate the machine.
 
@@ -107,6 +109,7 @@ type Config struct {
 	Deadline        time.Duration // 180m
 	MaxKicks        int           // 10
 	Logger          *slog.Logger
+	HideServerError bool          // omit the server's error text from logs
 }
 
 type Result struct{ Total, Synced, Failed, Kicks int }
@@ -133,7 +136,7 @@ Use an `httptest` server that plays back scripted kick and status responses and 
 | `TestRun_FollowsRunInProgress` | 409; finished | nil error, 1 kick |
 | `TestRun_RekicksAfterRestart` | 202; in progress; zeroed state without `finished_at`; 202; finished | nil error, 2 kicks |
 | `TestRun_KickLimit` | always 202, then zeroed state | `ErrKicksUsedUp`, exactly 10 kicks |
-| `TestRun_ServerError` | 202; finished with `error: "boom for a@b.c"` | `ErrServerRun`; `err.Error()` does not contain `boom` |
+| `TestRun_ServerError` | 202; finished with `error: "boom for a@b.c"` | `ErrServerRun`; `err.Error()` does not contain `boom`; the log does, unless `HideServerError` is set |
 | `TestRun_KickUnauthorized` | 401 | `ErrKickRejected`, 1 kick |
 | `TestRun_RetriesUnavailableKick` | 502; then 202; finished | nil error, 2 kicks |
 | `TestRun_IgnoresStaleFinishedState` | 502 while status shows an old finished run; then 202; in progress; finished with new counts | new counts, 2 kicks |
@@ -244,6 +247,7 @@ Copy the three queries from `daily-sync.yml`, keeping the `[4h]` window. Wrap ea
 | complete run, headroom OK | success, body `4 of 4 users processed, 1 failed, 1 kick(s)` | success | 0 |
 | kick limit reached | `/fail` | still checked and sent | 1 |
 | complete run, headroom critical | success | `/fail` | 1 |
+| complete run, headroom low (79 MiB) | success | success, body carries the warning | 0 |
 | complete run, metrics return 401 | success | success, body says unverified | 0 |
 | context cancelled mid-run | `/fail` | skipped | 1 |
 | `INTERNAL_SECRET` missing | `/fail` | skipped | 2 |
@@ -252,7 +256,7 @@ Copy the three queries from `daily-sync.yml`, keeping the `[4h]` window. Wrap ea
 
 - [ ] **Step 3: Implement**
 
-`main` uses `signal.NotifyContext` for SIGINT and SIGTERM. Send pings on `context.WithoutCancel(ctx)` with a 20 s timeout, so a cancelled run can still report. A ping that fails after its retries is logged and does not change the exit code. Do not send `/start`: Healthchecks.io would then expect a success within the grace time, which adds a second failure rule for no gain.
+`main` uses `signal.NotifyContext` for SIGINT and SIGTERM. Send pings on `context.WithoutCancel(ctx)` with a 20 s timeout, so a cancelled run can still report. Set `Config.HideServerError` when `GITHUB_ACTIONS=true`. A ping that fails after its retries is logged and does not change the exit code. Do not send `/start`: Healthchecks.io would then expect a success within the grace time, which adds a second failure rule for no gain.
 
 - [ ] **Step 4: Write the Dockerfile**
 
@@ -336,7 +340,7 @@ Until the merge, GitHub's schedule stays active as a backup. If both fire, the s
 
 - [ ] **Step 1:** Create both Healthchecks.io checks (period 1 day, grace 6 h, email on) and fill in `secrets.sh`.
 
-- [ ] **Step 2: A run completes, and an interrupted run is re-kicked.** Choose a quiet time at least 6 h after the last sync, so that there are users left to process.
+- [ ] **Step 2: A run completes, and an interrupted run is re-kicked.** Choose a quiet time at least 6 h after the last sync, so that there are users left to process. If Task 1 showed that runs follow the creation time, create the machine at the hour the nightly run should happen (about 02:00 UTC).
 
 ```bash
 source infrastructure/secrets.sh && ./infrastructure/deploy-scheduler.sh
@@ -345,11 +349,13 @@ fly logs -a efb-nightly-sync
 fly machine restart <efb-connector machine id> -a efb-connector
 ```
 
+Also confirm that the main app's `fly.toml` did not leak into the scheduler: `fly machine status <id> -a efb-nightly-sync --display-config` shows no services, mounts, `PORT` or `DB_PATH`, and `fly machines list -a efb-connector` still shows one machine.
+
 Expect a re-kick in the logs, then a complete run, and **both checks green in the Healthchecks.io UI**. Check the UI itself, because the service answers 200 even for an unknown ping URL.
 
 - [ ] **Step 3: A scheduled run completes.** The next day, confirm a run that nobody started. Note its start time on the issue.
 
-- [ ] **Step 4: A skipped run alerts.** Destroy the scheduler machine, set the `nightly-sync` check to period 1 h and grace 1 h, and wait for the email. Restore 1 day and 6 h, then rerun `deploy-scheduler.sh`. This starts another sync.
+- [ ] **Step 4: A skipped run alerts.** Destroy the scheduler machine, set the `nightly-sync` check to period 1 h and grace 1 h, and wait for the email. Restore 1 day and 6 h, then rerun `deploy-scheduler.sh`. This starts another sync, and the same creation-hour rule applies.
 
 - [ ] **Step 5:** Record the evidence for all three on the PR, mark it ready and merge.
 
