@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- #85 must be merged first. Until then, a user prompted to reconnect cannot repair a dead token through the settings form.
+- #85 must be merged before this is merged or deployed; implementation can happen earlier, in a draft PR. Until then, a user prompted to reconnect cannot repair a dead token through the settings form.
 - Never map this signature to `ErrGarminAuth`: a real Garmin block could then disconnect many users at once.
 - A plain 429 or 5xx without a rejected token never counts. It does not reset the count either; only a successful sync or a reconnect does.
 - Threshold: 3 nights. Nights are counted, not runs, because `daily-sync.yml` can kick the run up to 10 times in one night.
@@ -321,6 +321,7 @@ git commit -m "Show on the Garmin settings page that a reconnect is needed"
 - Modify: `internal/sync/engine.go`, `cmd/server/main.go`
 - Create: `internal/mailer/templates/garmin_reconnect.html.tmpl`, `internal/mailer/templates/garmin_reconnect.txt.tmpl`
 - Modify: `internal/i18n/en.go`, `internal/i18n/de.go`, `CLAUDE.md`
+- Modify: `internal/web/templates/partials/legal/privacy_en.html`, `internal/web/templates/partials/legal/privacy_de.html`
 - Test: `internal/database/db_test.go`, `internal/mailer/mailer_test.go`, `internal/sync/engine_test.go`
 
 **Interfaces:**
@@ -368,7 +369,7 @@ Copy the structure of the `efb_consent` pair, with `{{ .SettingsURL }}` as the l
 | `body_intro` | Garmin no longer accepts the login saved in EFB Connector. Your activities are not being synced to eFB at the moment. | Garmin akzeptiert die im EFB Connector gespeicherte Anmeldung nicht mehr. Deine Aktivitäten werden deshalb zurzeit nicht zu eFB übertragen. |
 | `body_action` | Please enter your Garmin login again in the settings: | Bitte gib deine Garmin-Zugangsdaten in den Einstellungen erneut ein: |
 | `cta` | Reconnect Garmin | Garmin neu verbinden |
-| `body_outro` | The nightly sync resumes after that. If you paddled in the meantime, use "Sync a custom date range" on the dashboard to catch up on those trips. | Danach läuft die nächtliche Synchronisierung wieder. Fahrten aus der Zwischenzeit holst du auf dem Dashboard über „Benutzerdefinierten Zeitraum synchronisieren“ nach. |
+| `body_outro` | The nightly sync resumes after that, but it only covers the last few days. You may need to start a manual sync for older trips: use "Sync a custom date range" on the dashboard. | Danach läuft die nächtliche Synchronisierung wieder, sie erfasst aber nur die letzten Tage. Für ältere Fahrten musst du eventuell eine manuelle Synchronisierung starten: auf dem Dashboard über „Benutzerdefinierten Zeitraum synchronisieren“. |
 
 Run: `go test ./internal/mailer ./internal/i18n`
 Expected: PASS
@@ -403,7 +404,18 @@ Expected: build failure, `WithBaseURL` undefined
 
 Restore both.
 
-- [ ] **Step 10: Document, verify, commit**
+- [ ] **Step 10: Update the privacy page**
+
+Both the email-address entry and the Resend entry mention only magic links. Replace the text after the dash:
+
+| Entry | EN | DE |
+|---|---|---|
+| Email address | for passwordless authentication via magic links and for notices about your sync (e.g. when a connection needs to be renewed) | für die Authentifizierung per Magic Link (passwortlose Anmeldung) und für Hinweise zu deiner Synchronisierung (z. B. wenn eine Verbindung erneuert werden muss) |
+| Resend | sending magic link emails and notices about your sync | Versand der Magic-Link-E-Mails und der Hinweise zu deiner Synchronisierung |
+
+Extend `TestHandlePrivacy_RendersGermanByDefault` to assert `Hinweise zu deiner Synchronisierung`. If the page shows a "last updated" date, set it to the date of the change.
+
+- [ ] **Step 11: Document, verify, commit**
 
 Extend the CLAUDE.md subsection from Task 4 with when the email is sent, the stored due flag and its retry.
 
@@ -423,5 +435,4 @@ git commit -m "Email users whose Garmin connection is durably broken"
 ## Out of scope
 
 - Reminder emails, and emails for broken EFB logins.
-- The privacy page describes Resend as used for "sending magic link emails". That is already incomplete because of the EFB consent email. Updating the legal text is the operator's call.
 - Typed errors in general (#64). The marker line can be folded into that ticket's structured `ERROR:` line.
