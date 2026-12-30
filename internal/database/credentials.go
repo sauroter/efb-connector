@@ -46,11 +46,13 @@ func (d *DB) saveGarminCredentials(userID int64, email, password string, valid b
 		INSERT INTO garmin_credentials (user_id, email_encrypted, password_encrypted, is_valid, last_error, updated_at)
 		VALUES (?, ?, ?, ?, ?, datetime('now'))
 		ON CONFLICT(user_id) DO UPDATE SET
-			email_encrypted    = excluded.email_encrypted,
-			password_encrypted = excluded.password_encrypted,
-			is_valid           = excluded.is_valid,
-			last_error         = excluded.last_error,
-			updated_at         = datetime('now')
+			email_encrypted      = excluded.email_encrypted,
+			password_encrypted   = excluded.password_encrypted,
+			is_valid             = excluded.is_valid,
+			last_error           = excluded.last_error,
+			login_rejected_count = 0,
+			login_rejected_at    = NULL,
+			updated_at           = datetime('now')
 	`, userID, encEmail, encPass, isValid, lastError)
 	if err != nil {
 		return fmt.Errorf("database: save garmin credentials for user %d: %w", userID, err)
@@ -108,14 +110,42 @@ func (d *DB) InvalidateGarminCredentials(userID int64, errMsg string) error {
 	return nil
 }
 
-// RevalidateGarminCredentials clears the is_valid=0 flag (e.g. after MFA or
-// a successful sync). The conditional WHERE makes it a no-op when already valid,
-// so the engine can call it on every successful run without spurious writes.
+// RecordGarminLoginRejected counts a rejection of userID's saved Garmin login
+// observed at time at, and returns the new count. It returns 0 without counting
+// when the last counted rejection is less than minGap before at, or when the
+// user has no valid credentials.
+func (d *DB) RecordGarminLoginRejected(userID int64, at time.Time, minGap time.Duration) (count int, err error) {
+	const layout = "2006-01-02 15:04:05"
+	err = d.db.QueryRow(`
+		UPDATE garmin_credentials
+		   SET login_rejected_count = login_rejected_count + 1,
+		       login_rejected_at    = ?,
+		       updated_at           = datetime('now')
+		 WHERE user_id = ? AND is_valid = 1
+		   AND (login_rejected_at IS NULL OR login_rejected_at <= ?)
+		RETURNING login_rejected_count
+	`, at.UTC().Format(layout), userID, at.Add(-minGap).UTC().Format(layout)).Scan(&count)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("database: record garmin login rejected for user %d: %w", userID, err)
+	}
+	return count, nil
+}
+
+// RevalidateGarminCredentials clears the is_valid=0 flag and the count of
+// rejected logins (e.g. after MFA or a successful sync). A counted user is
+// still valid, hence the second half of the condition. The conditional WHERE
+// makes it a no-op when there is nothing to clear, so the engine can call it on
+// every successful run without spurious writes.
 func (d *DB) RevalidateGarminCredentials(userID int64) error {
 	_, err := d.db.Exec(`
 		UPDATE garmin_credentials
-		   SET is_valid = 1, last_error = NULL, updated_at = datetime('now')
-		 WHERE user_id = ? AND is_valid = 0
+		   SET is_valid = 1, last_error = NULL,
+		       login_rejected_count = 0, login_rejected_at = NULL,
+		       updated_at = datetime('now')
+		 WHERE user_id = ? AND (is_valid = 0 OR login_rejected_count > 0)
 	`, userID)
 	if err != nil {
 		return fmt.Errorf("database: revalidate garmin credentials for user %d: %w", userID, err)

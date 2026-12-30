@@ -268,4 +268,14 @@ ALTER TABLE synced_activities ADD COLUMN start_lat     REAL;
 ALTER TABLE synced_activities ADD COLUMN start_lng     REAL;
 ALTER TABLE synced_activities ADD COLUMN end_lat       REAL;
 ALTER TABLE synced_activities ADD COLUMN end_lng       REAL;`,
+
+	// 0017 – count the nights on which Garmin rejected a saved login.
+	//
+	// The cause of such a rejection is only inferred, so one is not enough to
+	// ask the user to reconnect. Nights are counted rather than runs because
+	// the nightly job can be kicked several times in one night, which would
+	// otherwise reach the threshold within hours. login_rejected_at is when
+	// the last counted rejection happened, in UTC "2006-01-02 15:04:05" form.
+	`ALTER TABLE garmin_credentials ADD COLUMN login_rejected_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE garmin_credentials ADD COLUMN login_rejected_at    TEXT;`,
 }

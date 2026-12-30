@@ -550,6 +550,105 @@ func TestGarminCredentials_Revalidate(t *testing.T) {
 	}
 }
 
+// recordRejected calls RecordGarminLoginRejected with a 12h gap and fails the
+// test on error.
+func recordRejected(t *testing.T, db *DB, userID int64, at time.Time) int {
+	t.Helper()
+	count, err := db.RecordGarminLoginRejected(userID, at, 12*time.Hour)
+	if err != nil {
+		t.Fatalf("RecordGarminLoginRejected: %v", err)
+	}
+	return count
+}
+
+// The nightly run can be kicked several times in one night, so only calls at
+// least minGap apart count.
+func TestRecordGarminLoginRejected_CountsOncePerGap(t *testing.T) {
+	db := openTestDB(t)
+	u, _ := db.CreateUser("rejected_gap@example.com")
+	_ = db.SaveGarminCredentials(u.ID, "e@g.com", "p")
+	t0 := time.Date(2026, 3, 1, 2, 0, 0, 0, time.UTC)
+
+	for _, step := range []struct {
+		after time.Duration
+		want  int
+	}{
+		{0, 1},
+		{time.Hour, 0},
+		{24 * time.Hour, 2},
+		{48 * time.Hour, 3},
+		// Exactly minGap after the last counted call still counts.
+		{60 * time.Hour, 4},
+	} {
+		if got := recordRejected(t, db, u.ID, t0.Add(step.after)); got != step.want {
+			t.Errorf("count at t0+%v = %d, want %d", step.after, got, step.want)
+		}
+	}
+}
+
+func TestRecordGarminLoginRejected_ResetBySuccessOrReconnect(t *testing.T) {
+	cases := []struct {
+		name  string
+		reset func(t *testing.T, db *DB, userID int64)
+	}{
+		{"RevalidateGarminCredentials", func(t *testing.T, db *DB, userID int64) {
+			if err := db.RevalidateGarminCredentials(userID); err != nil {
+				t.Fatalf("RevalidateGarminCredentials: %v", err)
+			}
+			if valid, err := db.GetGarminCredentialsValid(userID); err != nil || !valid {
+				t.Fatalf("valid = %v, err = %v, want still valid", valid, err)
+			}
+		}},
+		{"SaveGarminCredentials", func(t *testing.T, db *DB, userID int64) {
+			if err := db.SaveGarminCredentials(userID, "e@g.com", "new"); err != nil {
+				t.Fatalf("SaveGarminCredentials: %v", err)
+			}
+		}},
+		{"SaveGarminCredentialsPendingMFA", func(t *testing.T, db *DB, userID int64) {
+			if err := db.SaveGarminCredentialsPendingMFA(userID, "e@g.com", "new", "MFA verification pending"); err != nil {
+				t.Fatalf("SaveGarminCredentialsPendingMFA: %v", err)
+			}
+			// The MFA handler revalidates once the code is accepted.
+			if err := db.RevalidateGarminCredentials(userID); err != nil {
+				t.Fatalf("RevalidateGarminCredentials: %v", err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			u, _ := db.CreateUser("rejected_reset@example.com")
+			_ = db.SaveGarminCredentials(u.ID, "e@g.com", "p")
+			t0 := time.Date(2026, 3, 1, 2, 0, 0, 0, time.UTC)
+			recordRejected(t, db, u.ID, t0)
+			if got := recordRejected(t, db, u.ID, t0.Add(24*time.Hour)); got != 2 {
+				t.Fatalf("count before reset = %d, want 2", got)
+			}
+
+			tc.reset(t, db, u.ID)
+
+			if got := recordRejected(t, db, u.ID, t0.Add(48*time.Hour)); got != 1 {
+				t.Errorf("count after reset = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestRecordGarminLoginRejected_IgnoresInvalidOrMissing(t *testing.T) {
+	db := openTestDB(t)
+	invalid, _ := db.CreateUser("rejected_invalid@example.com")
+	_ = db.SaveGarminCredentials(invalid.ID, "e@g.com", "p")
+	_ = db.InvalidateGarminCredentials(invalid.ID, "bad password")
+	missing, _ := db.CreateUser("rejected_missing@example.com")
+	t0 := time.Date(2026, 3, 1, 2, 0, 0, 0, time.UTC)
+
+	for name, id := range map[string]int64{"invalid": invalid.ID, "missing": missing.ID} {
+		if got := recordRejected(t, db, id, t0); got != 0 {
+			t.Errorf("%s credentials: count = %d, want 0", name, got)
+		}
+	}
+}
+
 func TestEFBCredentials_Revalidate(t *testing.T) {
 	db := openTestDB(t)
 	u, _ := db.CreateUser("efb_rev@example.com")
