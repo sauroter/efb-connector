@@ -2702,10 +2702,11 @@ func newMockEFBServerConsentGate(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// fakeMailer records every Send call.
+// fakeMailer records every Send call, and then returns err.
 type fakeMailer struct {
 	mu    stdsync.Mutex
 	calls []fakeMailerCall
+	err   error
 }
 
 type fakeMailerCall struct {
@@ -2726,7 +2727,7 @@ func (f *fakeMailer) Send(to string, lang i18n.Lang, name string, data map[strin
 		Data:        data,
 		SubjectArgs: subjectArgs,
 	})
-	return nil
+	return f.err
 }
 
 func (f *fakeMailer) Calls() int {
@@ -3008,19 +3009,23 @@ type garminNights struct {
 	db     *database.DB
 	gp     *mockGarminProvider
 	engine *SyncEngine
+	mailer *fakeMailer
 	now    time.Time
 }
 
 func newGarminNights(t *testing.T) *garminNights {
 	t.Helper()
 	n := &garminNights{
-		t:   t,
-		db:  openTestDB(t),
-		gp:  &mockGarminProvider{},
-		now: time.Date(2026, 4, 28, 3, 0, 0, 0, time.UTC),
+		t:      t,
+		db:     openTestDB(t),
+		gp:     &mockGarminProvider{},
+		mailer: &fakeMailer{},
+		now:    time.Date(2026, 4, 28, 3, 0, 0, 0, time.UTC),
 	}
 	n.engine = newEngineWithProvider(n.db, n.gp, &mockEFBProvider{})
 	n.engine.nowFunc = func() time.Time { return n.now }
+	WithMailer(n.mailer)(n.engine)
+	WithBaseURL("https://example.test")(n.engine)
 	return n
 }
 
@@ -3053,6 +3058,13 @@ func (n *garminNights) wantValid(userID int64, want bool, when string) {
 	}
 	if got != want {
 		n.t.Fatalf("%s: garmin valid = %v, want %v", when, got, want)
+	}
+}
+
+func (n *garminNights) wantEmails(want int, when string) {
+	n.t.Helper()
+	if got := n.mailer.Calls(); got != want {
+		n.t.Fatalf("%s: reconnect emails = %d, want %d", when, got, want)
 	}
 }
 
@@ -3164,6 +3176,7 @@ func TestSyncUsers_WidespreadRejectionFlagsNobody(t *testing.T) {
 	for _, id := range ids {
 		n.wantValid(id, true, fmt.Sprintf("user %d after four widespread nights", id))
 	}
+	n.wantEmails(0, "after four widespread nights")
 }
 
 func TestGarminRejectionsWidespread(t *testing.T) {
@@ -3182,4 +3195,135 @@ func TestGarminRejectionsWidespread(t *testing.T) {
 			t.Errorf("garminRejectionsWidespread(%d, %d) = %v, want %v", tt.rejected, tt.attempted, got, tt.want)
 		}
 	}
+}
+
+// A run that is cancelled, by a deadline or a second EFB rate limit, still
+// counts the rejections it saw and sends the emails that result from them.
+func TestSyncUsers_CountsRejectionsOfCancelledRun(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+
+	users, err := n.db.GetSyncableUsers()
+	if err != nil {
+		t.Fatalf("GetSyncableUsers: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = n.engine.SyncUsers(ctx, users, 1, func(UserSyncResult) { cancel() })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SyncUsers err = %v, want context.Canceled", err)
+	}
+
+	n.wantValid(user.ID, false, "third rejected night in a cancelled run")
+	n.wantEmails(1, "third rejected night in a cancelled run")
+}
+
+func TestSyncUsers_EmailsOnceWhenGarminFlagged(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+	if err := n.db.UpdatePreferredLang(user.ID, "de"); err != nil {
+		t.Fatalf("UpdatePreferredLang: %v", err)
+	}
+
+	n.night(errGarminRejected)
+	n.wantEmails(0, "after night 1")
+	n.night(errGarminRejected)
+	n.wantEmails(0, "after night 2")
+	n.night(errGarminRejected)
+	n.wantEmails(1, "after night 3")
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+	n.wantEmails(1, "after night 5")
+
+	call := n.mailer.Last()
+	if call.Name != "garmin_reconnect" {
+		t.Errorf("template = %q, want garmin_reconnect", call.Name)
+	}
+	if call.To != user.Email {
+		t.Errorf("to = %q, want %q", call.To, user.Email)
+	}
+	if call.Lang != i18n.DE {
+		t.Errorf("lang = %q, want %q", call.Lang, i18n.DE)
+	}
+	if got, want := call.Data["SettingsURL"], "https://example.test/settings/garmin"; got != want {
+		t.Errorf("SettingsURL = %v, want %q", got, want)
+	}
+}
+
+// These errors break the connection at once, without counting nights.
+func TestSyncUsers_EmailsOnDefinitiveGarminFailure(t *testing.T) {
+	for name, listErr := range map[string]error{
+		"auth":         garmin.ErrGarminAuth,
+		"mfa required": garmin.ErrGarminMFARequired,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newGarminNights(t)
+			setupUser(t, n.db)
+			// BASE_URL may be configured with a trailing slash.
+			WithBaseURL("https://example.test/")(n.engine)
+
+			n.night(listErr)
+			n.wantEmails(1, "after the failing night")
+			if got, want := n.mailer.Last().Data["SettingsURL"], "https://example.test/settings/garmin"; got != want {
+				t.Errorf("SettingsURL = %v, want %q", got, want)
+			}
+			n.night(listErr)
+			n.wantEmails(1, "a night later")
+		})
+	}
+}
+
+// By the time of the retry the user is no longer syncable, so the run that
+// repeats the email has no users to sync.
+func TestSyncUsers_RetriesReconnectEmailAfterSendFailure(t *testing.T) {
+	n := newGarminNights(t)
+	setupUser(t, n.db)
+
+	n.mailer.err = errors.New("mail service down")
+	n.night(garmin.ErrGarminAuth)
+	n.wantEmails(1, "failed attempt")
+
+	n.mailer.err = nil
+	users, err := n.db.GetSyncableUsers()
+	if err != nil || len(users) != 0 {
+		t.Fatalf("syncable users = %d, err = %v, want none", len(users), err)
+	}
+	n.night(nil)
+	n.wantEmails(2, "retry on the next night")
+	n.night(nil)
+	n.wantEmails(2, "a night after the successful retry")
+}
+
+func TestSyncUsers_NoReconnectEmailWhenReconnectedFirst(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	n.mailer.err = errors.New("mail service down")
+	n.night(garmin.ErrGarminAuth)
+	n.wantEmails(1, "failed attempt")
+
+	n.mailer.err = nil
+	if err := n.db.SaveGarminCredentials(user.ID, "garmin@example.com", "newpass"); err != nil {
+		t.Fatalf("SaveGarminCredentials: %v", err)
+	}
+	n.night(nil)
+	n.wantEmails(1, "after reconnecting")
+}
+
+// Someone who starts a sync sees the error on the page. The nightly run must
+// not email them about it later either.
+func TestSyncUser_ManualGarminFailureSendsNoEmail(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	n.gp.listErr = garmin.ErrGarminAuth
+	if _, err := n.engine.SyncUser(context.Background(), user.ID, "manual"); !errors.Is(err, garmin.ErrGarminAuth) {
+		t.Fatalf("SyncUser err = %v, want ErrGarminAuth", err)
+	}
+	n.wantValid(user.ID, false, "after the manual sync")
+	n.wantEmails(0, "after the manual sync")
+	n.night(nil)
+	n.wantEmails(0, "after the next nightly run")
 }

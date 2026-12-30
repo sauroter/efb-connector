@@ -278,4 +278,13 @@ ALTER TABLE synced_activities ADD COLUMN end_lng       REAL;`,
 	// the last counted rejection happened, in UTC "2006-01-02 15:04:05" form.
 	`ALTER TABLE garmin_credentials ADD COLUMN login_rejected_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE garmin_credentials ADD COLUMN login_rejected_at    TEXT;`,
+
+	// 0018 – remember who still has to be emailed about a broken connection.
+	//
+	// The flag is set when a nightly run finds the connection broken and
+	// cleared once the email went out. A failed send is therefore retried by
+	// the next run, although that run no longer syncs the user. Connections
+	// that were already invalid before this migration stay at 0 on purpose:
+	// their owners get no email.
+	`ALTER TABLE garmin_credentials ADD COLUMN reconnect_email_due INTEGER NOT NULL DEFAULT 0;`,
 }

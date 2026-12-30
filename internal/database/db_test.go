@@ -649,6 +649,105 @@ func TestRecordGarminLoginRejected_IgnoresInvalidOrMissing(t *testing.T) {
 	}
 }
 
+func TestGarminReconnectEmailDue(t *testing.T) {
+	setup := func(t *testing.T) (*DB, int64) {
+		t.Helper()
+		db := openTestDB(t)
+		u, err := db.CreateUser("reconnect_email@example.com")
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		if err := db.SaveGarminCredentials(u.ID, "e@g.com", "p"); err != nil {
+			t.Fatalf("SaveGarminCredentials: %v", err)
+		}
+		return db, u.ID
+	}
+	invalidate := func(t *testing.T, db *DB, userID int64) {
+		t.Helper()
+		if err := db.InvalidateGarminCredentials(userID, "rejected"); err != nil {
+			t.Fatalf("InvalidateGarminCredentials: %v", err)
+		}
+	}
+	mark := func(t *testing.T, db *DB, userID int64) {
+		t.Helper()
+		if err := db.MarkGarminReconnectEmailDue(userID); err != nil {
+			t.Fatalf("MarkGarminReconnectEmailDue: %v", err)
+		}
+	}
+	wantDue := func(t *testing.T, db *DB, when string, want ...int64) {
+		t.Helper()
+		users, err := db.UsersDueGarminReconnectEmail()
+		if err != nil {
+			t.Fatalf("UsersDueGarminReconnectEmail: %v", err)
+		}
+		var got []int64
+		for _, u := range users {
+			got = append(got, u.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: due users = %v, want %v", when, got, want)
+		}
+	}
+
+	t.Run("valid connection is not marked", func(t *testing.T) {
+		db, id := setup(t)
+		mark(t, db, id)
+		wantDue(t, db, "after marking")
+		// The list hides valid connections, so only invalidating shows
+		// whether the flag was stored.
+		invalidate(t, db, id)
+		wantDue(t, db, "after a later invalidation")
+	})
+
+	t.Run("invalid connection is due until cleared", func(t *testing.T) {
+		db, id := setup(t)
+		invalidate(t, db, id)
+		wantDue(t, db, "before marking")
+		mark(t, db, id)
+		wantDue(t, db, "after marking", id)
+		if err := db.ClearGarminReconnectEmailDue(id); err != nil {
+			t.Fatalf("ClearGarminReconnectEmailDue: %v", err)
+		}
+		wantDue(t, db, "after clearing")
+	})
+
+	for name, reconnect := range map[string]func(*DB, int64) error{
+		"RevalidateGarminCredentials": func(db *DB, id int64) error {
+			return db.RevalidateGarminCredentials(id)
+		},
+		"SaveGarminCredentials": func(db *DB, id int64) error {
+			return db.SaveGarminCredentials(id, "e@g.com", "new")
+		},
+		"SaveGarminCredentialsPendingMFA": func(db *DB, id int64) error {
+			return db.SaveGarminCredentialsPendingMFA(id, "e@g.com", "new", "MFA verification pending")
+		},
+	} {
+		t.Run(name+" withdraws the email", func(t *testing.T) {
+			db, id := setup(t)
+			invalidate(t, db, id)
+			mark(t, db, id)
+			wantDue(t, db, "after marking", id)
+			if err := reconnect(db, id); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			wantDue(t, db, "after reconnecting")
+			// A leftover flag would only surface at the next invalidation.
+			invalidate(t, db, id)
+			wantDue(t, db, "after a later invalidation")
+		})
+	}
+
+	t.Run("user with sync disabled is not listed", func(t *testing.T) {
+		db, id := setup(t)
+		invalidate(t, db, id)
+		mark(t, db, id)
+		if _, err := db.db.Exec(`UPDATE users SET sync_enabled = 0 WHERE id = ?`, id); err != nil {
+			t.Fatalf("disable sync: %v", err)
+		}
+		wantDue(t, db, "with sync disabled")
+	})
+}
+
 func TestEFBCredentials_Revalidate(t *testing.T) {
 	db := openTestDB(t)
 	u, _ := db.CreateUser("efb_rev@example.com")

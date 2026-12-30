@@ -164,7 +164,7 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	syncOpts := []syncsvc.Option{syncsvc.WithMailer(mailerSvc)}
+	syncOpts := []syncsvc.Option{syncsvc.WithMailer(mailerSvc), syncsvc.WithBaseURL(baseURL)}
 	if rivermapClient != nil {
 		syncOpts = append(syncOpts, syncsvc.WithRivermap(rivermapClient))
 	}

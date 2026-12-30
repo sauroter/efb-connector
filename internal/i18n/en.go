@@ -340,6 +340,13 @@ var En = map[string]string{
 	"email.garmin_upgrade.body_action": "Your connection will be re-established automatically on the next sync. If you experience any issues, you can re-enter your Garmin credentials here:",
 	"email.garmin_upgrade.cta":         "Open Garmin Settings",
 
+	// ── Email: Garmin reconnect required ──
+	"email.garmin_reconnect.subject":     "EFB Connector: Please reconnect Garmin",
+	"email.garmin_reconnect.body_intro":  "Garmin no longer accepts the login saved in EFB Connector. Your activities are not being synced to eFB at the moment.",
+	"email.garmin_reconnect.body_action": "Please enter your Garmin login again in the settings:",
+	"email.garmin_reconnect.cta":         "Reconnect Garmin",
+	"email.garmin_reconnect.body_outro":  "The nightly sync resumes after that, but it only covers the last few days. You may need to start a manual sync for older trips: use \"Sync a custom date range\" on the dashboard.",
+
 	// ── Email: feedback notification (admin-facing) ──
 	// Translator note: `email.feedback.subject` (%s) and
 	// `email.feedback.user_id_label` (%d) are format strings — both

@@ -339,6 +339,13 @@ var De = map[string]string{
 	"email.garmin_upgrade.body_action": "Deine Verbindung wird beim nächsten Sync automatisch neu aufgebaut. Falls dabei Probleme auftreten, kannst du deine Garmin-Zugangsdaten unter dem folgenden Link neu eingeben:",
 	"email.garmin_upgrade.cta":         "Garmin-Einstellungen öffnen",
 
+	// ── Email: Garmin reconnect required ──
+	"email.garmin_reconnect.subject":     "EFB Connector: Bitte Garmin neu verbinden",
+	"email.garmin_reconnect.body_intro":  "Garmin akzeptiert die im EFB Connector gespeicherte Anmeldung nicht mehr. Deine Aktivitäten werden deshalb zurzeit nicht zu eFB übertragen.",
+	"email.garmin_reconnect.body_action": "Bitte gib deine Garmin-Zugangsdaten in den Einstellungen erneut ein:",
+	"email.garmin_reconnect.cta":         "Garmin neu verbinden",
+	"email.garmin_reconnect.body_outro":  "Danach läuft die nächtliche Synchronisierung wieder, sie erfasst aber nur die letzten Tage. Für ältere Fahrten musst du eventuell eine manuelle Synchronisierung starten: auf dem Dashboard über „Benutzerdefinierten Zeitraum synchronisieren“.",
+
 	// ── Email: feedback notification (admin-facing) ──
 	// Translator note: `email.feedback.subject` (%s) and
 	// `email.feedback.user_id_label` (%d) are format strings — both

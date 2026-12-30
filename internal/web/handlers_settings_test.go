@@ -644,13 +644,23 @@ func TestHandleImpressum_RendersGermanByDefault(t *testing.T) {
 
 func TestHandlePrivacy_RendersGermanByDefault(t *testing.T) {
 	h := newTestHarness(t)
-	resp, err := h.client.Get(h.srv.URL + "/privacy")
+	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/privacy", nil)
+	// German is only the default for browsers that ask for it.
+	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	resp, err := h.client.Do(req)
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if want := "Hinweise zu deiner Synchronisierung"; !strings.Contains(string(body), want) {
+		t.Errorf("privacy page does not mention %q", want)
 	}
 }
 
