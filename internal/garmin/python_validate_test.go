@@ -197,8 +197,10 @@ func TestCompleteMFA_ReturnsLatestSubmission(t *testing.T) {
 	p := NewPythonGarminProvider(writeMFAScript(t, tokenAwareScript), nil)
 	defer p.Close()
 
+	var latest GarminCredentials
 	for _, email := range []string{"mfa-a@example.com", "mfa-b@example.com"} {
-		status, err := p.ValidateWithMFA(context.Background(), 7, GarminCredentials{Email: email, Password: "right"})
+		latest = GarminCredentials{Email: email, Password: "right", TokenStorePath: t.TempDir()}
+		status, err := p.ValidateWithMFA(context.Background(), 7, latest)
 		if err != nil || status != "needs_mfa" {
 			t.Fatalf("ValidateWithMFA = %q, %v; want needs_mfa", status, err)
 		}
@@ -207,7 +209,7 @@ func TestCompleteMFA_ReturnsLatestSubmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteMFA: %v", err)
 	}
-	if creds.Email != "mfa-b@example.com" {
-		t.Errorf("CompleteMFA returned %q, want the latest submission", creds.Email)
+	if creds != latest {
+		t.Errorf("CompleteMFA returned %+v, want the latest submission %+v", creds, latest)
 	}
 }

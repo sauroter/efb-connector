@@ -30,7 +30,7 @@ type MFASession struct {
 	stdout        *bufio.Scanner
 	stderr        bytes.Buffer
 	created       time.Time
-	creds         GarminCredentials // as submitted; TokenStorePath is updated only on success
+	creds         GarminCredentials // as submitted; the store at TokenStorePath is written only on success
 	tmpTokenDir   string            // temp token store the subprocess writes new tokens to
 	encryptionKey []byte            // AES key for the permanent store (nil if disabled)
 }

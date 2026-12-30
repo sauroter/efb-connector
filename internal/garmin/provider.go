@@ -166,8 +166,9 @@ type GarminProvider interface {
 	// CompleteMFA sends the MFA code to complete a previously started
 	// interactive validation.  On success it returns the credentials passed
 	// to the matching ValidateWithMFA; on error, the zero value.  Returns
-	// ErrGarminAuth on invalid code, and ErrGarminUnavailable when Garmin
-	// does not answer in time or the new tokens cannot be stored.
+	// ErrGarminMFARequired when the code is not accepted, and
+	// ErrGarminUnavailable when Garmin does not answer in time or the new
+	// tokens cannot be stored.
 	CompleteMFA(userID int64, code string) (GarminCredentials, error)
 
 	// HasMFASession reports whether an active MFA session exists for the

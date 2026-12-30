@@ -895,7 +895,7 @@ func TestGarminMFASubmit_UnavailableIsNotInvalidCode(t *testing.T) {
 }
 
 // An MFA attempt that never completes must not disturb the connection the
-// user already has, nor let a sync vouch for the unverified credentials.
+// user already has: the stored credentials stay the old ones and stay valid.
 func TestGarminMFA_UnfinishedAttemptKeepsOldCredentials(t *testing.T) {
 	for _, submitWrongCode := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wrongCode=%v", submitWrongCode), func(t *testing.T) {
@@ -911,7 +911,10 @@ func TestGarminMFA_UnfinishedAttemptKeepsOldCredentials(t *testing.T) {
 			h.garmin.SimulateMFA = true
 			h.garmin.MFAErr = garmin.ErrGarminAuth
 
-			postForm(t, h, "/settings/garmin", url.Values{"email": {"new@example.com"}, "password": {"new"}})
+			resp := postForm(t, h, "/settings/garmin", url.Values{"email": {"new@example.com"}, "password": {"new"}})
+			if loc := resp.Header.Get("Location"); loc != "/settings/garmin/mfa" {
+				t.Fatalf("credentials POST redirected to %q, want /settings/garmin/mfa", loc)
+			}
 			if submitWrongCode {
 				postForm(t, h, "/settings/garmin/mfa", url.Values{"mfa_code": {"000000"}})
 			}
