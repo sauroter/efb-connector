@@ -1061,7 +1061,7 @@ print(json.dumps({"status": "ok"}), flush=True)
 	cancel()
 	time.Sleep(100 * time.Millisecond) // let a CommandContext kill land, if any
 
-	if err := p.CompleteMFA(7, "123456"); err != nil {
+	if _, err := p.CompleteMFA(7, "123456"); err != nil {
 		t.Fatalf("CompleteMFA after request context ended: %v", err)
 	}
 }
@@ -1147,7 +1147,8 @@ time.sleep(30)
 	}
 
 	start := time.Now()
-	assertMFATimeout(t, p.CompleteMFA(7, "123456"))
+	_, err = p.CompleteMFA(7, "123456")
+	assertMFATimeout(t, err)
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("CompleteMFA took %v, want ~200ms", elapsed)
 	}

@@ -30,9 +30,9 @@ type MFASession struct {
 	stdout        *bufio.Scanner
 	stderr        bytes.Buffer
 	created       time.Time
-	tmpTokenDir   string // temp token store the subprocess writes new tokens to
-	realTokenDir  string // permanent token store, updated only on success
-	encryptionKey []byte // AES key for the permanent store (nil if disabled)
+	creds         GarminCredentials // as submitted; TokenStorePath is updated only on success
+	tmpTokenDir   string            // temp token store the subprocess writes new tokens to
+	encryptionKey []byte            // AES key for the permanent store (nil if disabled)
 }
 
 // PythonGarminProvider implements GarminProvider by shelling out to the
@@ -593,8 +593,8 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 	case "needs_mfa":
 		// MFA session takes ownership of tmpTokenDir — prevent deferred cleanup.
 		cleanupTmpDir = false
+		session.creds = creds
 		session.tmpTokenDir = tmpTokenDir
-		session.realTokenDir = creds.TokenStorePath
 		session.encryptionKey = p.encryptionKey
 		p.mfaSessionsMu.Lock()
 		if p.closed {
@@ -623,15 +623,17 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 }
 
 // CompleteMFA sends the MFA code to a previously started validate-mfa
-// subprocess and returns nil on success.
-func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
+// subprocess and, on success, returns the credentials that session was
+// started with.
+func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) (GarminCredentials, error) {
+	var none GarminCredentials
 	p.mfaSessionsMu.Lock()
 	session, ok := p.mfaSessions[userID]
 	delete(p.mfaSessions, userID)
 	p.mfaSessionsMu.Unlock()
 
 	if !ok {
-		return fmt.Errorf("garmin: no MFA session for user %d", userID)
+		return none, fmt.Errorf("garmin: no MFA session for user %d", userID)
 	}
 
 	defer os.RemoveAll(session.tmpTokenDir)
@@ -644,18 +646,18 @@ func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
 	if writeErr != nil {
 		_ = session.cmd.Process.Kill()
 		_ = session.cmd.Wait()
-		return fmt.Errorf("garmin: write MFA code: %w", writeErr)
+		return none, fmt.Errorf("garmin: write MFA code: %w", writeErr)
 	}
 
 	// Read the response.
 	if ok, reason := session.scanLine(context.Background(), p.mfaReadTimeout); !ok {
 		_ = session.cmd.Wait()
 		if reason != nil {
-			return reason
+			return none, reason
 		}
 		// No "mfa" in this text: classifyError matches it as a keyword,
 		// and only stderr should decide the class here.
-		return classifyError(
+		return none, classifyError(
 			context.TODO(),
 			fmt.Errorf("garmin: validate subprocess exited without answering the code"),
 			session.stderr.String(),
@@ -666,21 +668,24 @@ func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
 	if err := json.Unmarshal(session.stdout.Bytes(), &resp); err != nil {
 		_ = session.cmd.Process.Kill()
 		_ = session.cmd.Wait()
-		return fmt.Errorf("garmin: parse MFA response: %w", err)
+		return none, fmt.Errorf("garmin: parse MFA response: %w", err)
 	}
 
 	// Wait for the process to finish.
 	_ = session.cmd.Wait()
 
 	if resp.Status != "ok" {
-		return classifyError(
+		return none, classifyError(
 			context.TODO(),
 			fmt.Errorf("garmin: MFA verification failed: %s", resp.Message),
 			session.stderr.String(),
 		)
 	}
 
-	return promoteTokens(session.encryptionKey, session.tmpTokenDir, session.realTokenDir)
+	if err := promoteTokens(session.encryptionKey, session.tmpTokenDir, session.creds.TokenStorePath); err != nil {
+		return none, err
+	}
+	return session.creds, nil
 }
 
 // cancelMFASession kills and cleans up any existing MFA session for the user.

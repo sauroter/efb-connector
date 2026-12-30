@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -890,5 +891,65 @@ func TestGarminMFASubmit_UnavailableIsNotInvalidCode(t *testing.T) {
 	}
 	if f := flashFrom(resp); f != "flash.garmin_unavailable" {
 		t.Errorf("flash = %q, want flash.garmin_unavailable", f)
+	}
+}
+
+// An MFA attempt that never completes must not disturb the connection the
+// user already has, nor let a sync vouch for the unverified credentials.
+func TestGarminMFA_UnfinishedAttemptKeepsOldCredentials(t *testing.T) {
+	for _, submitWrongCode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrongCode=%v", submitWrongCode), func(t *testing.T) {
+			h := newTestHarness(t)
+			loginAs(t, h, "mfa-keep@example.com")
+			u, err := h.db.GetUserByEmail("mfa-keep@example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.SaveGarminCredentials(u.ID, "old@example.com", "old"); err != nil {
+				t.Fatal(err)
+			}
+			h.garmin.SimulateMFA = true
+			h.garmin.MFAErr = garmin.ErrGarminAuth
+
+			postForm(t, h, "/settings/garmin", url.Values{"email": {"new@example.com"}, "password": {"new"}})
+			if submitWrongCode {
+				postForm(t, h, "/settings/garmin/mfa", url.Values{"mfa_code": {"000000"}})
+			}
+
+			email, pass, err := h.db.GetGarminCredentials(u.ID)
+			if err != nil || email != "old@example.com" || pass != "old" {
+				t.Errorf("stored = %q/%q, %v; want the old credentials", email, pass, err)
+			}
+			if valid, _ := h.db.GetGarminCredentialsValid(u.ID); !valid {
+				t.Error("unfinished MFA attempt invalidated the working connection")
+			}
+		})
+	}
+}
+
+func TestGarminMFA_SuccessStoresNewCredentials(t *testing.T) {
+	h := newTestHarness(t)
+	uid := loginAs(t, h, "mfa-ok@example.com")
+	if err := h.db.SaveGarminCredentials(uid, "old@example.com", "old"); err != nil {
+		t.Fatal(err)
+	}
+	h.garmin.SimulateMFA = true
+
+	postForm(t, h, "/settings/garmin", url.Values{"email": {"new@example.com"}, "password": {"new"}})
+	email, pass, err := h.db.GetGarminCredentials(uid)
+	if err != nil || email != "old@example.com" || pass != "old" {
+		t.Errorf("stored before the code = %q/%q, %v; want the old credentials", email, pass, err)
+	}
+
+	resp := postForm(t, h, "/settings/garmin/mfa", url.Values{"mfa_code": {"123456"}})
+	if loc := resp.Header.Get("Location"); loc != "/dashboard" {
+		t.Errorf("redirect = %q, want /dashboard", loc)
+	}
+	email, pass, err = h.db.GetGarminCredentials(uid)
+	if err != nil || email != "new@example.com" || pass != "new" {
+		t.Errorf("stored = %q/%q, %v; want the new credentials", email, pass, err)
+	}
+	if valid, _ := h.db.GetGarminCredentialsValid(uid); !valid {
+		t.Error("credentials not valid after MFA")
 	}
 }

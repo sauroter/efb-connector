@@ -146,7 +146,7 @@ func TestCompleteMFA_ReplacesTokensOnlyOnSuccess(t *testing.T) {
 				}
 				if tt.code == "" {
 					p.Close()
-				} else if err := p.CompleteMFA(7, tt.code); (err == nil) != (tt.code == "123456") {
+				} else if _, err := p.CompleteMFA(7, tt.code); (err == nil) != (tt.code == "123456") {
 					t.Errorf("CompleteMFA(%s) = %v", tt.code, err)
 				}
 				if got := storedToken(t, key, store); got != tt.wantToken {
@@ -191,4 +191,23 @@ func TestValidateWithMFA_UnwritableTokenStoreFails(t *testing.T) {
 			t.Errorf("ValidateWithMFA = %q, %v; want \"\", ErrGarminUnavailable", status, err)
 		}
 	})
+}
+
+func TestCompleteMFA_ReturnsLatestSubmission(t *testing.T) {
+	p := NewPythonGarminProvider(writeMFAScript(t, tokenAwareScript), nil)
+	defer p.Close()
+
+	for _, email := range []string{"mfa-a@example.com", "mfa-b@example.com"} {
+		status, err := p.ValidateWithMFA(context.Background(), 7, GarminCredentials{Email: email, Password: "right"})
+		if err != nil || status != "needs_mfa" {
+			t.Fatalf("ValidateWithMFA = %q, %v; want needs_mfa", status, err)
+		}
+	}
+	creds, err := p.CompleteMFA(7, "123456")
+	if err != nil {
+		t.Fatalf("CompleteMFA: %v", err)
+	}
+	if creds.Email != "mfa-b@example.com" {
+		t.Errorf("CompleteMFA returned %q, want the latest submission", creds.Email)
+	}
 }
