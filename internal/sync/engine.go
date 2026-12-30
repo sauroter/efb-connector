@@ -408,9 +408,15 @@ func (s *SyncEngine) doSync(ctx context.Context, userID, runID int64, log *slog.
 	if err != nil {
 		// On auth failure: mark credentials invalid.
 		if errors.Is(err, garmin.ErrGarminAuth) || errors.Is(err, garmin.ErrGarminMFARequired) {
-			log.Warn("garmin auth failure, invalidating credentials", "error", err)
-			if invErr := s.db.InvalidateGarminCredentials(userID, err.Error()); invErr != nil {
-				log.Error("failed to invalidate garmin credentials", "error", invErr)
+			// A cancelled run kills the Python process mid-login, and what
+			// it leaves on stderr can read as an authentication failure.
+			if ctx.Err() != nil {
+				log.Warn("garmin auth failure in a cancelled run, keeping credentials", "error", err)
+			} else {
+				log.Warn("garmin auth failure, invalidating credentials", "error", err)
+				if invErr := s.db.InvalidateGarminCredentials(userID, err.Error()); invErr != nil {
+					log.Error("failed to invalidate garmin credentials", "error", invErr)
+				}
 			}
 		}
 		return 0, 0, 0, 0, 0, false, fmt.Errorf("sync: list activities: %w", err)
@@ -1602,13 +1608,19 @@ func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) {
 //
 // Errors are logged and do not stop the remaining users.
 func (s *SyncEngine) sendDueGarminReconnectEmails() {
-	if s.mailer == nil || s.baseURL == "" {
+	if s.mailer == nil {
 		return
 	}
 
 	users, err := s.db.UsersDueGarminReconnectEmail()
 	if err != nil {
 		s.logger.Error("failed to load users due a garmin reconnect email", "error", err)
+		return
+	}
+	if s.baseURL == "" {
+		if len(users) > 0 {
+			s.logger.Warn("garmin reconnect emails not sent: no base URL configured", "waiting", len(users))
+		}
 		return
 	}
 	for _, user := range users {

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -48,6 +49,7 @@ type mockGarminProvider struct {
 	diagnostics   garmin.ListDiagnostics
 	listErr       error
 	listPanic     bool              // when true, ListActivities panics (tests the worker recover boundary)
+	onList        func()            // when set, runs inside ListActivities
 	gpxData       map[string][]byte // activityID → GPX bytes
 	downloadErr   map[string]error  // activityID → error
 	validateErr   error
@@ -60,6 +62,9 @@ func (m *mockGarminProvider) ListActivities(_ context.Context, _ garmin.GarminCr
 	m.lastListStart = start
 	m.lastListEnd = end
 	m.lastListOpts = opts
+	if m.onList != nil {
+		m.onList()
+	}
 	if m.listPanic {
 		panic("mock garmin: simulated panic in ListActivities")
 	}
@@ -3272,6 +3277,64 @@ func TestSyncUsers_EmailsOnDefinitiveGarminFailure(t *testing.T) {
 			n.night(listErr)
 			n.wantEmails(1, "a night later")
 		})
+	}
+}
+
+// Cancelling a run kills the Python process mid-login, and what it leaves on
+// stderr can read as an authentication failure.
+func TestSyncUsers_CancelledLoginDoesNotDisconnect(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.gp.onList = cancel
+	n.gp.listErr = garmin.ErrGarminAuth
+
+	err := n.engine.SyncUsers(ctx, []database.User{*user}, 1, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SyncUsers err = %v, want context.Canceled", err)
+	}
+
+	n.wantValid(user.ID, true, "after the cancelled run")
+	n.wantEmails(0, "after the cancelled run")
+	due, err := n.db.UsersDueGarminReconnectEmail()
+	if err != nil {
+		t.Fatalf("UsersDueGarminReconnectEmail: %v", err)
+	}
+	if len(due) != 0 {
+		t.Errorf("due users = %v, want none", due)
+	}
+}
+
+// BASE_URL is optional at startup, so a missing one must not disable the emails
+// unnoticed.
+func TestSyncUsers_WarnsWhenReconnectEmailsLackBaseURL(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+	var logs bytes.Buffer
+	n.engine.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	WithBaseURL("")(n.engine)
+	const warning = "garmin reconnect emails not sent: no base URL configured"
+
+	n.night(nil)
+	if strings.Contains(logs.String(), warning) {
+		t.Errorf("warned with nobody due:\n%s", logs.String())
+	}
+
+	n.night(garmin.ErrGarminAuth)
+	n.wantEmails(0, "without a base URL")
+	if got := strings.Count(logs.String(), warning); got != 1 {
+		t.Errorf("warnings = %d, want 1:\n%s", got, logs.String())
+	}
+	if !strings.Contains(logs.String(), "waiting=1") {
+		t.Errorf("warning lacks the number of users waiting:\n%s", logs.String())
+	}
+	due, err := n.db.UsersDueGarminReconnectEmail()
+	if err != nil {
+		t.Fatalf("UsersDueGarminReconnectEmail: %v", err)
+	}
+	if len(due) != 1 || due[0].ID != user.ID {
+		t.Errorf("due users = %v, want only user %d", due, user.ID)
 	}
 }
 

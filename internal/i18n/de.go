@@ -285,7 +285,7 @@ var De = map[string]string{
 	"flash.logged_out":                       "Du wurdest abgemeldet.",
 	"flash.email_password_required":          "E-Mail und Passwort sind erforderlich.",
 	"flash.garmin_invalid":                   "Garmin-Zugangsdaten sind ungültig. Bitte überprüfe sie und versuche es erneut.",
-	"flash.garmin_unavailable":               "Garmin blockiert vorübergehend Verbindungen. Das löst sich normalerweise innerhalb weniger Minuten — bitte versuche es später erneut.",
+	"flash.garmin_unavailable":               "Garmin blockiert vorübergehend Verbindungen. Das löst sich normalerweise innerhalb weniger Minuten — bitte versuche es später erneut. Falls das öfter passiert, prüfe, ob du dich mit derselben E-Mail-Adresse und demselben Passwort auf connect.garmin.com anmelden kannst.",
 	"flash.garmin_mfa_invalid":               "Ungültiger Verifizierungscode. Bitte gib deine Zugangsdaten erneut ein und versuche es noch einmal.",
 	"flash.garmin_mfa_expired":               "Verifizierungssitzung abgelaufen. Bitte gib deine Zugangsdaten erneut ein.",
 	"flash.save_credentials_failed":          "Zugangsdaten konnten nicht gespeichert werden. Bitte versuche es erneut.",

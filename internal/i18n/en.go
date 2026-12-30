@@ -286,7 +286,7 @@ var En = map[string]string{
 	"flash.logged_out":                       "You have been logged out.",
 	"flash.email_password_required":          "Email and password are required.",
 	"flash.garmin_invalid":                   "Garmin credentials are invalid. Please check and try again.",
-	"flash.garmin_unavailable":               "Garmin is temporarily blocking connections. This usually resolves within a few minutes — please try again later.",
+	"flash.garmin_unavailable":               "Garmin is temporarily blocking connections. This usually resolves within a few minutes — please try again later. If this keeps happening, check that you can sign in at connect.garmin.com with the same email and password.",
 	"flash.garmin_mfa_invalid":               "Invalid verification code. Please re-enter your credentials and try again.",
 	"flash.garmin_mfa_expired":               "Verification session expired. Please re-enter your credentials.",
 	"flash.save_credentials_failed":          "Failed to save credentials. Please try again.",
