@@ -2993,3 +2993,193 @@ func TestSyncUser_GetFailedActivitiesErrorAbortsRun(t *testing.T) {
 		t.Errorf("EFB logins = %d, uploads = %d, want 0/0", ep.loginCount, ep.uploadCount)
 	}
 }
+
+// ──────────────────────────────────────────────
+// Rejected Garmin logins
+// ──────────────────────────────────────────────
+
+// errGarminRejected has the shape the garmin package returns for a dead saved
+// login: always unavailable as well as rejected.
+var errGarminRejected = fmt.Errorf("%w (%w)", garmin.ErrGarminUnavailable, garmin.ErrGarminLoginRejected)
+
+// garminNights drives an engine through scheduled runs on a stepped clock.
+type garminNights struct {
+	t      *testing.T
+	db     *database.DB
+	gp     *mockGarminProvider
+	engine *SyncEngine
+	now    time.Time
+}
+
+func newGarminNights(t *testing.T) *garminNights {
+	t.Helper()
+	n := &garminNights{
+		t:   t,
+		db:  openTestDB(t),
+		gp:  &mockGarminProvider{},
+		now: time.Date(2026, 4, 28, 3, 0, 0, 0, time.UTC),
+	}
+	n.engine = newEngineWithProvider(n.db, n.gp, &mockEFBProvider{})
+	n.engine.nowFunc = func() time.Time { return n.now }
+	return n
+}
+
+// syncAll performs one scheduled run in which every Garmin listing returns
+// listErr, without advancing the clock.
+func (n *garminNights) syncAll(listErr error) {
+	n.t.Helper()
+	n.gp.listErr = listErr
+	users, err := n.db.GetSyncableUsers()
+	if err != nil {
+		n.t.Fatalf("GetSyncableUsers: %v", err)
+	}
+	if err := n.engine.SyncUsers(context.Background(), users, 1, nil); err != nil {
+		n.t.Fatalf("SyncUsers: %v", err)
+	}
+}
+
+// night performs one scheduled run and moves on to the next night.
+func (n *garminNights) night(listErr error) {
+	n.t.Helper()
+	n.syncAll(listErr)
+	n.now = n.now.Add(24 * time.Hour)
+}
+
+func (n *garminNights) wantValid(userID int64, want bool, when string) {
+	n.t.Helper()
+	got, err := n.db.GetGarminCredentialsValid(userID)
+	if err != nil {
+		n.t.Fatalf("GetGarminCredentialsValid: %v", err)
+	}
+	if got != want {
+		n.t.Fatalf("%s: garmin valid = %v, want %v", when, got, want)
+	}
+}
+
+func TestSyncUsers_FlagsGarminAfterThreeRejectedNights(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, true, "after night 1")
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, true, "after night 2")
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, false, "after night 3")
+
+	users, err := n.db.GetSyncableUsers()
+	if err != nil {
+		t.Fatalf("GetSyncableUsers: %v", err)
+	}
+	if len(users) != 0 {
+		t.Errorf("syncable users = %d, want 0", len(users))
+	}
+
+	diag, err := n.db.GetFeedbackDiagnostics(user.ID)
+	if err != nil {
+		t.Fatalf("GetFeedbackDiagnostics: %v", err)
+	}
+	if !diag.GarminInvalid {
+		t.Error("GarminInvalid = false, want true")
+	}
+	// Spelled out rather than taken from the constant: users see this text.
+	const wantReason = "Garmin no longer accepts the saved login, please reconnect"
+	if diag.GarminLastError != wantReason {
+		t.Errorf("GarminLastError = %q, want %q", diag.GarminLastError, wantReason)
+	}
+}
+
+func TestSyncUsers_SuccessResetsRejectedNights(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+	n.night(nil)
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, true, "two rejected nights after a success")
+
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, false, "three rejected nights after a success")
+}
+
+// An outage says nothing about the saved login: it neither counts towards the
+// limit nor clears what was counted before it.
+func TestSyncUsers_PlainUnavailableNeverCounts(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	for range 5 {
+		n.night(garmin.ErrGarminUnavailable)
+	}
+	n.wantValid(user.ID, true, "after five plain outages")
+
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+	n.night(garmin.ErrGarminUnavailable)
+	n.wantValid(user.ID, true, "two rejected nights and an outage")
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, false, "third rejected night after an outage")
+}
+
+// The nightly workflow re-kicks a failed run several times within one night.
+func TestSyncUsers_SameNightRekickCountsOnce(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	for range 3 {
+		n.syncAll(errGarminRejected)
+	}
+	n.wantValid(user.ID, true, "after three runs in one night")
+}
+
+func TestSyncUser_ManualRejectionsNeverCount(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+
+	n.gp.listErr = errGarminRejected
+	for range 3 {
+		if _, err := n.engine.SyncUser(context.Background(), user.ID, "manual"); !errors.Is(err, garmin.ErrGarminLoginRejected) {
+			t.Fatalf("SyncUser err = %v, want ErrGarminLoginRejected", err)
+		}
+		n.now = n.now.Add(24 * time.Hour)
+	}
+	n.night(errGarminRejected)
+	n.night(errGarminRejected)
+	n.wantValid(user.ID, true, "three manual rejections and two rejected nights")
+}
+
+// Many users rejected at once points at Garmin, not at their logins.
+func TestSyncUsers_WidespreadRejectionFlagsNobody(t *testing.T) {
+	n := newGarminNights(t)
+	var ids []int64
+	for range 6 {
+		ids = append(ids, setupUser(t, n.db).ID)
+	}
+
+	for range 4 {
+		n.night(errGarminRejected)
+	}
+	for _, id := range ids {
+		n.wantValid(id, true, fmt.Sprintf("user %d after four widespread nights", id))
+	}
+}
+
+func TestGarminRejectionsWidespread(t *testing.T) {
+	tests := []struct {
+		rejected, attempted int
+		want                bool
+	}{
+		{0, 0, false},
+		{4, 4, false},
+		{5, 20, true},
+		{5, 21, false},
+		{25, 100, true},
+	}
+	for _, tt := range tests {
+		if got := garminRejectionsWidespread(tt.rejected, tt.attempted); got != tt.want {
+			t.Errorf("garminRejectionsWidespread(%d, %d) = %v, want %v", tt.rejected, tt.attempted, got, tt.want)
+		}
+	}
+}

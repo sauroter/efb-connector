@@ -44,6 +44,29 @@ const ConsentEmailRateLimit = 7 * 24 * time.Hour
 // email and surfaced as the action target there.
 const efbConsentURL = "https://efb.kanu-efb.de/interpretation/usersmap"
 
+// garminRejectedNightsLimit is how many nights Garmin has to reject a user's
+// saved login before we ask them to reconnect. A single rejection can also be
+// Garmin having a bad night.
+const garminRejectedNightsLimit = 3
+
+// garminRejectedMinGap is the minimum time between two counted rejections. The
+// nightly workflow may start the run several times in one night, and those
+// runs must count once.
+const garminRejectedMinGap = 12 * time.Hour
+
+// garminWidespreadMinUsers and garminWidespreadPercent describe a run in which
+// so many logins were rejected that the cause is more likely Garmin than the
+// users. Both have to be reached: the minimum keeps a handful of dead logins in
+// a small run from looking like an outage.
+const (
+	garminWidespreadMinUsers = 5
+	garminWidespreadPercent  = 25
+)
+
+// garminReconnectReason is stored as the user's last Garmin error. It does not
+// blame the password, because the cause is only inferred.
+const garminReconnectReason = "Garmin no longer accepts the saved login, please reconnect"
+
 // SyncEngine orchestrates the per-user sync flow.
 type SyncEngine struct {
 	db     *database.DB
@@ -1343,6 +1366,9 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	// Collect results.
 	type indexedResult struct {
 		result UserSyncResult
+		// garminRejected stays out of UserSyncResult, which is a public
+		// JSON shape.
+		garminRejected bool
 	}
 	results := make(chan indexedResult, len(users))
 
@@ -1367,7 +1393,7 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 				// nightly run and silently abandoning every remaining user.
 				// Containing it here marks just that user failed and lets the
 				// run continue.
-				result, loggedIn := func() (result UserSyncResult, loggedIn bool) {
+				result, loggedIn, garminRejected := func() (result UserSyncResult, loggedIn, garminRejected bool) {
 					result = UserSyncResult{UserID: user.ID, Email: user.Email}
 					defer func() {
 						if rec := recover(); rec != nil {
@@ -1376,11 +1402,13 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							result.Status = "failed"
 							result.Error = fmt.Sprintf("panic: %v", rec)
 							loggedIn = false
+							garminRejected = false
 						}
 					}()
 
 					runID, lgd, syncErr := s.syncUserReportingLogin(ctx, user.ID, "scheduled", SyncOptions{})
 					loggedIn = lgd
+					garminRejected = errors.Is(syncErr, garmin.ErrGarminLoginRejected)
 
 					if syncErr != nil {
 						log.Error("sync failed for user", "error", syncErr, "run_id", runID)
@@ -1422,14 +1450,14 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							}
 						}
 					}
-					return result, loggedIn
+					return result, loggedIn, garminRejected
 				}()
 
 				if onProgress != nil {
 					onProgress(result)
 				}
 
-				results <- indexedResult{result: result}
+				results <- indexedResult{result: result, garminRejected: garminRejected}
 
 				// Pace inter-user EFB logins to stay under the
 				// portal's per-IP rate limit — but only after a user
@@ -1461,7 +1489,14 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	}()
 
 	var totalSynced, totalFailed int
+	// attempted can be lower than len(users) when the run is cancelled.
+	var attempted int
+	var rejected []int64
 	for r := range results {
+		attempted++
+		if r.garminRejected {
+			rejected = append(rejected, r.result.UserID)
+		}
 		if r.result.Status == "failed" {
 			totalFailed++
 		} else {
@@ -1475,12 +1510,62 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 		"failed", totalFailed,
 	)
 
+	// Also after a cancelled run: the rejections it did see are real.
+	s.applyGarminRejections(rejected, attempted)
+
 	// If context was cancelled, report it.
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
 	return nil
+}
+
+// garminRejectionsWidespread reports whether so many of the attempted users had
+// their Garmin login rejected that Garmin itself is the likely cause.
+func garminRejectionsWidespread(rejected, attempted int) bool {
+	return rejected >= garminWidespreadMinUsers && rejected*100 >= attempted*garminWidespreadPercent
+}
+
+// applyGarminRejections counts a rejected night for each of the given users and
+// marks the Garmin connection of those who reached the limit as needing a
+// reconnect. attempted is the number of users the run got to. When rejections
+// are widespread nobody is counted, so that a Garmin-side block cannot
+// disconnect many users at once.
+//
+// Database errors are logged and do not stop the remaining users.
+func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) {
+	if garminRejectionsWidespread(len(rejected), attempted) {
+		s.logger.Warn("garmin rejected many saved logins in one run; not counting them",
+			"rejected", len(rejected), "attempted", attempted)
+		return
+	}
+
+	for _, userID := range rejected {
+		log := s.logger.With("user_id", userID)
+
+		count, err := s.db.RecordGarminLoginRejected(userID, s.nowFunc(), garminRejectedMinGap)
+		if err != nil {
+			log.Error("failed to record rejected garmin login", "error", err)
+			continue
+		}
+		if count == 0 {
+			// Already counted tonight, or the credentials changed meanwhile.
+			continue
+		}
+		log.Info("garmin rejected the saved login", "nights", count, "limit", garminRejectedNightsLimit)
+
+		// At or above rather than equal, so that a failed invalidation is
+		// retried the next night.
+		if count < garminRejectedNightsLimit {
+			continue
+		}
+		if err := s.db.InvalidateGarminCredentials(userID, garminReconnectReason); err != nil {
+			log.Error("failed to invalidate garmin credentials", "error", err)
+			continue
+		}
+		log.Warn("garmin connection marked as needing a reconnect", "nights", count)
+	}
 }
 
 // server5xxRe matches the "status 5XX" pattern in EFB error messages, where
