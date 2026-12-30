@@ -275,7 +275,7 @@ git commit -m "Ask for a Garmin reconnect after three rejected nights"
 The dashboard banner and the settings overview already react to an invalid connection, and the banner's wording is neutral about the cause. The page the banner links to always shows a green "Connected" badge.
 
 **Files:**
-- Modify: `internal/web/handlers_credentials.go` (`handleGarminSettings`), `internal/web/templates/pages/settings_garmin.html`
+- Modify: `internal/web/handlers_credentials.go` (`handleGarminSettingsForm`), `internal/web/templates/pages/settings_garmin.html`
 - Modify: `CLAUDE.md`
 - Test: `internal/web/handlers_credentials_test.go`
 
@@ -294,7 +294,7 @@ Pass `"Invalid"` from `GetGarminCredentialsValid`, logging errors the way `handl
 
 - [ ] **Step 4: Document it in CLAUDE.md**
 
-Add a short subsection under "Garmin token cache and the profile-fetch trap" covering: the `LOGIN_REJECTED:` marker and why it is emitted from Python; three nights, not runs; what resets the count; the guard and its log line; and that a garminconnect bump must be checked with `make test-python` in a venv that has the library, since CI does not have it.
+Add a short subsection under "Garmin token cache and the profile-fetch trap" covering: the `LOGIN_REJECTED:` marker and why it is emitted from Python; three nights, not runs; what resets the count; the guard and its log line; and that a garminconnect bump must be checked with `make test-python` in a venv that has the library, since CI does not run the Python tests.
 
 - [ ] **Step 5: Verify everything, then commit**
 
