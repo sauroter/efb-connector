@@ -26,10 +26,22 @@ func (s *Server) handleGarminSettingsForm(w http.ResponseWriter, r *http.Request
 		connected = true
 	}
 
+	// A failed lookup must not claim the connection needs a reconnect.
+	var invalid bool
+	if connected {
+		valid, err := s.db.GetGarminCredentialsValid(userID)
+		if err != nil {
+			s.logger.Warn("garmin settings: get garmin is_valid", "user_id", userID, "error", err)
+		} else {
+			invalid = !valid
+		}
+	}
+
 	s.render(w, r, "settings_garmin.html", map[string]any{
 		"Flash":     flash(w, r),
 		"CSRFToken": s.auth.CSRFToken(r),
 		"Connected": connected,
+		"Invalid":   invalid,
 		"Email":     email,
 	})
 }

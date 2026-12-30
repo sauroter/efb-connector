@@ -73,6 +73,14 @@ Two things to keep in mind when touching this:
 
 When triaging "why is this user hitting SSO every run", check for the `keeping cached token` warning on stderr.
 
+### Dead saved logins
+
+`scripts/garmin_fetch.py:_login_tolerating_profile` prints a `LOGIN_REJECTED:` line when the cached token was refused and the fallback sign-in ran out of strategies. `classifyError` checks for that line before its keywords and returns `ErrGarminLoginRejected` together with `ErrGarminUnavailable`, never `ErrGarminAuth`: a real Garmin block looks the same and must not disconnect users. The verdict comes from Python because only it sees the whole exception chain — garminconnect replaces the "strategies exhausted" message when the last strategy got a 429. The marker must not contain `mfa`, `429` or any other keyword `classifyError` matches.
+
+The connection is marked invalid ("please reconnect") after three rejected **nights**, not runs: `daily-sync.yml` can start the run several times a night, so rejections less than 12h apart count once. Only the scheduled run over all users counts. A plain 429 or 5xx neither counts nor resets; the count is cleared by a successful Garmin activity listing (even if the sync fails later) or a reconnect. If at least 5 users **and** at least 25% of those attempted are rejected in one run, nobody is counted and the run logs `garmin rejected many saved logins in one run; not counting them`.
+
+The detection depends on garminconnect's wording and internals, and CI does not run the Python tests. Check a version bump with `make test-python` in a venv that has the library; without it the test against the real library is skipped.
+
 ## Configuration
 
 The server is configured via environment variables:

@@ -19,7 +19,11 @@
     <article class="settings-card">
       <header>
         <strong>{{call .T "garmin.current"}}</strong>
-        <span class="status-badge status-connected" style="float:right;">{{call .T "common.connected"}}</span>
+        {{if .Invalid}}
+          <span class="status-badge status-partial" style="float:right;">{{call .T "common.needs_reauth"}}</span>
+        {{else}}
+          <span class="status-badge status-connected" style="float:right;">{{call .T "common.connected"}}</span>
+        {{end}}
       </header>
       <p>{{call .T "garmin.account"}} <strong>{{.Email}}</strong></p>
       <form method="POST" action="/settings/garmin/delete"
