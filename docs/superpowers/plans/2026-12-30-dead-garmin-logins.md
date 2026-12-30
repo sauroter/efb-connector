@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** After three nights in which Garmin rejected a user's cached token and the password fallback was exhausted too, mark the connection as needing a reconnect, so the user is prompted and nightly retries stop.
+**Goal:** After three nights in which Garmin rejected a user's cached token and the password fallback was exhausted too, mark the connection as needing a reconnect, so the user is prompted and nightly retries stop. Email users once when a nightly run finds their Garmin connection durably broken.
 
-**Architecture:** `garmin_fetch.py` recognises the signature and prints a marker line; `classifyError` turns the marker into a new sentinel that still counts as `ErrGarminUnavailable`. `SyncUsers` collects the affected users, and at the end of the run counts one night for each, unless so many were affected that Garmin itself is the likelier cause. At three nights it calls the existing `InvalidateGarminCredentials`, which already drives the dashboard banner, the feedback diagnosis and the nightly user selection.
+**Architecture:** `garmin_fetch.py` recognises the signature and prints a marker line; `classifyError` turns the marker into a new sentinel that still counts as `ErrGarminUnavailable`. `SyncUsers` collects the affected users, and at the end of the run counts one night for each, unless so many were affected that Garmin itself is the likelier cause. At three nights it calls the existing `InvalidateGarminCredentials`, which already drives the dashboard banner, the feedback diagnosis and the nightly user selection. A stored "email due" flag then drives one email per breakage through the existing mailer.
 
 **Tech Stack:** Go 1.27, SQLite, Python 3 with garminconnect 0.3.17.
 
-**Spec:** GitHub issue #86 (`gh issue view 86`)
+**Spec:** GitHub issue #86 (`gh issue view 86`), plus the user email requested during plan review (Task 5)
 
 ## Global Constraints
 
@@ -32,6 +32,11 @@
 - **Mass-failure guard:** skip counting when at least 5 users, and at least 25% of the users attempted, show the signature in one run. The existing backlog of dead logins fails together on the first night, so a tighter guard could block the fix permanently. The guard logs a warning when it trips.
 - **Manual syncs never count**, but a successful one resets the count and clears the flag. A wrongly flagged user can therefore recover with "sync now".
 
+- **"Durably broken" means a nightly run marked the connection invalid**: after three rejected nights, or at once when Garmin clearly refuses the login or asks for an MFA code (`ErrGarminAuth`, `ErrGarminMFARequired`). In each case nightly syncs have stopped and only the user can restart them. Counts 1 and 2, plain outages and manual syncs send nothing.
+- **One email per breakage, no reminders.** Reconnecting or a successful sync cancels an unsent email; a later breakage sends a new one.
+- **The email is stored as due, not just sent.** Flagged users are skipped by later nightly runs, so a failed send would otherwise be lost for good.
+- **Connections already invalid at deploy get no email.** The flag starts at 0, which avoids a surprise mailing about old breakages.
+
 ## Review Focus
 
 - The nightly run is re-kicked after a server restart: one night must count once (Task 2, Task 3).
@@ -39,6 +44,7 @@
 - Garmin rejects tokens for everyone at once: nobody is flagged (Task 3).
 - The last fallback strategy fails with a 429: still recognised (Task 1).
 - A flagged user follows the banner to the Garmin settings page: it must not say "Connected" (Task 4).
+- The email provider is down on the night a user is flagged: the email goes out the next night (Task 5).
 
 ## Before Task 1: check the guard against production
 
@@ -306,6 +312,109 @@ git add internal/web CLAUDE.md
 git commit -m "Show on the Garmin settings page that a reconnect is needed"
 ```
 
+---
+
+### Task 5: Email the user when the connection is durably broken
+
+**Files:**
+- Modify: `internal/database/migrations.go` (append 0018), `internal/database/credentials.go`
+- Modify: `internal/sync/engine.go`, `cmd/server/main.go`
+- Create: `internal/mailer/templates/garmin_reconnect.html.tmpl`, `internal/mailer/templates/garmin_reconnect.txt.tmpl`
+- Modify: `internal/i18n/en.go`, `internal/i18n/de.go`, `CLAUDE.md`
+- Test: `internal/database/db_test.go`, `internal/mailer/mailer_test.go`, `internal/sync/engine_test.go`
+
+**Interfaces:**
+- Consumes: `applyGarminRejections` and the results loop from Task 3; `Mailer.Send`
+- Produces: `func (d *DB) MarkGarminReconnectEmailDue(userID int64) error`, `func (d *DB) UsersDueGarminReconnectEmail() ([]User, error)`, `func (d *DB) ClearGarminReconnectEmailDue(userID int64) error`
+- Produces: `func WithBaseURL(u string) Option` in `internal/sync`
+
+- [ ] **Step 1: Write the failing database tests**
+
+`TestGarminReconnectEmailDue`, as subtests:
+
+- marking a user whose connection is valid has no effect: the due list is empty;
+- after `InvalidateGarminCredentials` and marking, the list holds that user, and clearing empties it;
+- after marking, each of `RevalidateGarminCredentials`, `SaveGarminCredentials` and `SaveGarminCredentialsPendingMFA` empties the list;
+- a user with `sync_enabled = 0` is not listed.
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `go test ./internal/database -run TestGarminReconnectEmailDue`
+Expected: build failure, methods undefined
+
+- [ ] **Step 3: Implement the database part**
+
+- Migration 0018: `ALTER TABLE garmin_credentials ADD COLUMN reconnect_email_due INTEGER NOT NULL DEFAULT 0;`
+- `MarkGarminReconnectEmailDue` updates only rows with `is_valid = 0`, so a user who reconnected during the run is not emailed.
+- `UsersDueGarminReconnectEmail` returns active, sync-enabled users with `is_valid = 0 AND reconnect_email_due = 1`, using the column list and `scanUserRow` as in `GetSyncableUsers`.
+- `RevalidateGarminCredentials` and the `ON CONFLICT` branch of `saveGarminCredentials` also set the flag to 0.
+
+Run the same command. Expected: PASS
+
+- [ ] **Step 4: Write the failing mailer test**
+
+`TestMailer_GarminReconnect_RendersInBothLanguages`, modelled on `TestMailer_EFBConsent_RendersInBothLanguages`: both bodies contain the settings URL and the subject matches the language. Add `garmin_reconnect` to the table in `TestMailer_AllTemplates_NoUnresolvedKeysOrActions`.
+
+Run: `go test ./internal/mailer`
+Expected: FAIL, template not defined
+
+- [ ] **Step 5: Add the templates and copy**
+
+Copy the structure of the `efb_consent` pair, with `{{ .SettingsURL }}` as the link. Keys `email.garmin_reconnect.*`:
+
+| Key | EN | DE |
+|---|---|---|
+| `subject` | EFB Connector: Please reconnect Garmin | EFB Connector: Bitte Garmin neu verbinden |
+| `body_intro` | Garmin no longer accepts the login saved in EFB Connector. Your activities are not being synced to eFB at the moment. | Garmin akzeptiert die im EFB Connector gespeicherte Anmeldung nicht mehr. Deine Aktivitäten werden deshalb zurzeit nicht zu eFB übertragen. |
+| `body_action` | Please enter your Garmin login again in the settings: | Bitte gib deine Garmin-Zugangsdaten in den Einstellungen erneut ein: |
+| `cta` | Reconnect Garmin | Garmin neu verbinden |
+| `body_outro` | The nightly sync resumes after that. If you paddled in the meantime, use "Sync a custom date range" on the dashboard to catch up on those trips. | Danach läuft die nächtliche Synchronisierung wieder. Fahrten aus der Zwischenzeit holst du auf dem Dashboard über „Benutzerdefinierten Zeitraum synchronisieren“ nach. |
+
+Run: `go test ./internal/mailer ./internal/i18n`
+Expected: PASS
+
+- [ ] **Step 6: Write the failing engine tests**
+
+Use `fakeMailer`, extended with an `err error` field that `Send` returns after recording the call, and `WithBaseURL("https://example.test")`. Reuse the one-night helper from Task 3.
+
+- `TestSyncUsers_EmailsOnceWhenGarminFlagged`: rejected for five nights. No email after nights 1 and 2, exactly one after night 3, still one after night 5. Template `garmin_reconnect`, the user's address and language, `SettingsURL` = `https://example.test/settings/garmin`.
+- `TestSyncUsers_EmailsOnDefinitiveGarminFailure`: one night of `ErrGarminAuth`, and separately of `ErrGarminMFARequired`: one email each.
+- `TestSyncUsers_RetriesReconnectEmailAfterSendFailure`: the send fails on the night of flagging and works the next night, when there are no syncable users: two attempts, then none on a further night.
+- `TestSyncUsers_NoReconnectEmailWhenReconnectedFirst`: the send fails, the user saves credentials again, next night succeeds: no further attempt.
+- `TestSyncUser_ManualGarminFailureSendsNoEmail`: `SyncUser(…, "manual")` with `ErrGarminAuth`: no email.
+- `TestSyncUsers_WidespreadRejectionFlagsNobody` (Task 3): also assert no email.
+
+- [ ] **Step 7: Run them to verify they fail**
+
+Run: `go test ./internal/sync -run 'Email'`
+Expected: build failure, `WithBaseURL` undefined
+
+- [ ] **Step 8: Implement in the engine**
+
+- `WithBaseURL` stores the public URL. In `cmd/server/main.go`, pass the configured `BASE_URL` next to `WithMailer`.
+- In the results loop of `SyncUsers`, also collect users whose error is `ErrGarminAuth` or `ErrGarminMFARequired`. After `applyGarminRejections`, call `MarkGarminReconnectEmailDue` for those and for the users flagged by count.
+- Then call a new method `sendDueGarminReconnectEmails()`. It returns early without a mailer or base URL, sends to every user from `UsersDueGarminReconnectEmail`, and clears the flag only after a successful send. Errors are logged and do not stop the loop or fail the run. Log `user_id`, not the address.
+- All of this runs before the `ctx.Err()` return, and also when the user list is empty.
+
+- [ ] **Step 9: Prove the tests catch a regression**
+
+- clear the flag even when sending fails → `RetriesReconnectEmailAfterSendFailure` fails
+- do not clear it after sending → `EmailsOnceWhenGarminFlagged` fails
+
+Restore both.
+
+- [ ] **Step 10: Document, verify, commit**
+
+Extend the CLAUDE.md subsection from Task 4 with when the email is sent, the stored due flag and its retry.
+
+Run: `make test && make lint`
+Expected: all pass, 0 lint issues
+
+```bash
+git add internal cmd CLAUDE.md
+git commit -m "Email users whose Garmin connection is durably broken"
+```
+
 ## After deploying
 
 - Existing dead logins are flagged after the third nightly run, not the first.
@@ -313,5 +422,6 @@ git commit -m "Show on the Garmin settings page that a reconnect is needed"
 
 ## Out of scope
 
-- Emailing flagged users. They see the prompt only when they open the dashboard.
+- Reminder emails, and emails for broken EFB logins.
+- The privacy page describes Resend as used for "sending magic link emails". That is already incomplete because of the EFB consent email. Updating the legal text is the operator's call.
 - Typed errors in general (#64). The marker line can be folded into that ticket's structured `ERROR:` line.
