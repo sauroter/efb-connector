@@ -14,7 +14,7 @@
 
 - "Add a regression test for the change, and prove it fails when the change is temporarily reverted."
 - "Read the Garmin sections of CLAUDE.md before touching `internal/garmin` or `scripts/garmin_fetch.py`."
-- "Close this item in the same PR (\"Fixes #N\")": the implementation PR body says `Fixes #85`.
+- "Close this item in the same PR ("Fixes #N")": the implementation PR body says `Fixes #85`.
 - "A failed attempt must leave the existing tokens untouched."
 - "Keep the explicit `_install_profile_tolerance` call on the MFA path." `scripts/garmin_fetch.py` needs no change at all; leave it alone.
 - Create token temp dirs only with `makeTokenTempDir()` (it resolves symlinks; garminconnect rejects symlinked paths).
