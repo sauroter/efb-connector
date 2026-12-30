@@ -328,6 +328,37 @@ def _profile_failure_label(exc):
     return f"http-{status // 100}xx"
 
 
+# Printed when a cached token was refused and the fallback sign-in ran out of
+# strategies. classifyError() in internal/garmin/python.go looks for this line,
+# so the text must not contain any keyword it matches.
+LOGIN_REJECTED_MARKER = (
+    "LOGIN_REJECTED: cached token refused and fallback sign-in exhausted"
+)
+
+
+def _fallback_exhausted(exc):
+    """True when garminconnect tried every login strategy and none worked.
+
+    The library's outer exception can lose that text, so walk the
+    __cause__/__context__ chain. "All login strategies rate limited" is a
+    different message and deliberately does not count.
+    """
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if "all login strategies exhausted" in str(current).lower():
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+class _ProfileState:
+    """What the profile hook saw during a login."""
+
+    token_rejected = False
+
+
 def _install_profile_tolerance(client, auth_error_cls):
     """Make a transient profile/settings failure non-fatal *inside* login().
 
@@ -350,7 +381,11 @@ def _install_profile_tolerance(client, auth_error_cls):
     profile via _load_social_profile() when it is unset -- outside this hook --
     and raise a "log in again" error that classifyError maps to neither auth
     nor unavailable.
+
+    Returns a _ProfileState whose token_rejected turns True once a
+    non-transient profile failure is let through to login().
     """
+    state = _ProfileState()
     original = getattr(client, "_load_profile_and_settings", None)
     if original is None:
         # garminconnect < 0.3.5 fetched the profile inline with no interception,
@@ -362,7 +397,7 @@ def _install_profile_tolerance(client, auth_error_cls):
             "transient profile failures may now cost a full SSO login",
             file=sys.stderr,
         )
-        return
+        return state
 
     def tolerant():
         try:
@@ -372,6 +407,7 @@ def _install_profile_tolerance(client, auth_error_cls):
                 raise
             if not _is_transient_profile_failure(e):
                 # Token may genuinely be dead: let garminconnect re-authenticate.
+                state.token_rejected = True
                 raise
             print(
                 f"Warning: {e} ({_profile_failure_label(e)}); keeping cached "
@@ -380,17 +416,22 @@ def _install_profile_tolerance(client, auth_error_cls):
             )
 
     client._load_profile_and_settings = tolerant
+    return state
 
 
 def _login_tolerating_profile(client, tokenstore, auth_error_cls):
     """Run client.login(tokenstore=...), tolerating non-fatal post-auth
     metadata failures (see _is_optional_profile_error). Token authentication
     has already completed when those fire, so the client remains usable."""
-    _install_profile_tolerance(client, auth_error_cls)
+    state = _install_profile_tolerance(client, auth_error_cls)
     try:
         client.login(tokenstore=tokenstore)
-    except auth_error_cls as e:
-        if not _is_optional_profile_error(e):
+    except Exception as e:
+        # Checked before the class test below: an exhausted fallback surfaces
+        # as different exception types depending on the last strategy's error.
+        if state.token_rejected and _fallback_exhausted(e):
+            print(LOGIN_REJECTED_MARKER, file=sys.stderr)
+        if not (isinstance(e, auth_error_cls) and _is_optional_profile_error(e)):
             raise
         print(
             f"Warning: {e}; continuing (token auth succeeded, "

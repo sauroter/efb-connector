@@ -24,6 +24,12 @@ var (
 	// connections (rate limiting, CAPTCHA, Cloudflare challenges).  The user
 	// cannot do anything about this — it resolves on its own.
 	ErrGarminUnavailable = errors.New("garmin: temporarily unavailable")
+
+	// ErrGarminLoginRejected is returned when the cached token was refused and
+	// the fallback sign-in ran out of strategies.  It always accompanies
+	// ErrGarminUnavailable, and one occurrence is not proof of bad
+	// credentials: a Garmin block can look the same for a night.
+	ErrGarminLoginRejected = errors.New("garmin: saved login no longer accepted")
 )
 
 // GarminCredentials holds the authentication material and optional token

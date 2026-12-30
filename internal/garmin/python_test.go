@@ -1172,3 +1172,50 @@ sys.stdin.readline()
 		t.Error("session stored on a closed provider")
 	}
 }
+
+func TestClassifyError_LoginRejected(t *testing.T) {
+	const marker = "LOGIN_REJECTED: cached token refused and fallback sign-in exhausted"
+
+	tests := []struct {
+		name            string
+		stderr          string
+		wantRejected    bool
+		wantUnavailable bool
+	}{
+		{
+			name:            "marker line",
+			stderr:          "portal returned 429\n" + marker + "\nError connecting to Garmin: Too many login attempts",
+			wantRejected:    true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "plain rate limit",
+			stderr:          "Error connecting to Garmin: Too many login attempts (429)",
+			wantUnavailable: true,
+		},
+		{
+			name:            "exhausted without rejected token",
+			stderr:          "All login strategies exhausted: 403",
+			wantUnavailable: true,
+		},
+		{
+			name:            "marker text inside a traceback line",
+			stderr:          `Traceback: print("LOGIN_REJECTED: x") 429`,
+			wantUnavailable: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := classifyError(context.Background(), errors.New("exit status 1"), tt.stderr)
+			if got := errors.Is(err, ErrGarminLoginRejected); got != tt.wantRejected {
+				t.Errorf("errors.Is(ErrGarminLoginRejected) = %v, want %v (err: %v)", got, tt.wantRejected, err)
+			}
+			if got := errors.Is(err, ErrGarminUnavailable); got != tt.wantUnavailable {
+				t.Errorf("errors.Is(ErrGarminUnavailable) = %v, want %v (err: %v)", got, tt.wantUnavailable, err)
+			}
+			if errors.Is(err, ErrGarminAuth) || errors.Is(err, ErrGarminMFARequired) {
+				t.Errorf("must not be an auth or MFA error: %v", err)
+			}
+		})
+	}
+}
