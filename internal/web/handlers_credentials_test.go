@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -69,5 +70,29 @@ func TestEFBSettingsSave_UsesPerRequestSession(t *testing.T) {
 	}
 	if !required {
 		t.Error("consent_required not set: consent check did not use the per-request session")
+	}
+}
+
+// The dashboard banner for a dead login links here, so the page must not keep
+// claiming the connection is fine.
+func TestGarminSettings_ShowsNeedsReauthWhenInvalid(t *testing.T) {
+	h := newTestHarness(t)
+	uid := loginAs(t, h, "garminstale@example.com")
+
+	body := getBody(t, h.client, h.srv.URL+"/settings/garmin")
+	if !strings.Contains(body, "status-connected") {
+		t.Error("valid connection should show the connected badge")
+	}
+
+	if err := h.db.InvalidateGarminCredentials(uid, "x"); err != nil {
+		t.Fatalf("InvalidateGarminCredentials: %v", err)
+	}
+
+	body = getBody(t, h.client, h.srv.URL+"/settings/garmin")
+	if !strings.Contains(body, "status-partial") {
+		t.Error("invalid connection should show the needs-reauth badge")
+	}
+	if strings.Contains(body, "status-connected") {
+		t.Error("invalid connection should not show the connected badge")
 	}
 }

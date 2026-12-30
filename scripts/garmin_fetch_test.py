@@ -14,6 +14,7 @@ or simply:
 """
 
 import contextlib
+import importlib.util
 import io
 import json
 import tempfile
@@ -612,3 +613,166 @@ class ValidateMFAProfileToleranceTest(unittest.TestCase):
 
         self.assertEqual(cm.exception.code, 0, "MFA setup must succeed")
         self.assertTrue(dumped, "tokens must be persisted despite the profile blip")
+
+
+EXHAUSTED = "All login strategies exhausted: Portal returned 429"
+
+
+class _FakeGarmin:
+    """login() mirrors garminconnect: profile fetch, then SSO fallback."""
+
+    def __init__(self, status, login_error, token_loaded=True):
+        self.status, self.login_error = status, login_error
+        self.token_loaded = token_loaded
+
+    def _load_profile_and_settings(self):
+        try:
+            raise Exception(f"API Error {self.status}")
+        except Exception as inner:
+            raise _FakeAuthError("Failed to retrieve social profile") from inner
+
+    def login(self, tokenstore=None):
+        if self.token_loaded:
+            try:
+                self._load_profile_and_settings()
+                return
+            except _FakeAuthError:
+                pass
+        # The outer message deliberately loses "strategies exhausted".
+        raise Exception("Too many login attempts") from Exception(self.login_error)
+
+
+def _stderr_for(client, auth_error_cls=_FakeAuthError):
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), contextlib.suppress(Exception):
+        gf._login_tolerating_profile(client, "/tokens", auth_error_cls)
+    return stderr.getvalue()
+
+
+class LoginRejectedMarkerTest(unittest.TestCase):
+    """A cached token the API refuses, followed by a fallback sign-in that runs
+    out of strategies, is the only trace a dead Garmin login leaves. Go counts
+    these nights before asking the user to reconnect."""
+
+    def test_marker_has_the_prefix_go_parses(self):
+        # classifyError in internal/garmin/python.go parses this prefix; the
+        # rest of the line is free text.
+        self.assertTrue(gf.LOGIN_REJECTED_MARKER.startswith("LOGIN_REJECTED: "))
+
+    def test_rejected_token_and_exhausted_fallback(self):
+        self.assertIn(gf.LOGIN_REJECTED_MARKER,
+                      _stderr_for(_FakeGarmin(401, EXHAUSTED)).splitlines())
+
+    def test_auth_error_from_exhausted_fallback(self):
+        # garminconnect raises its auth error instead when the last strategy's
+        # text mentions 401, so the marker must not depend on the class.
+        class _AuthWrapped(_FakeGarmin):
+            def login(self, tokenstore=None):
+                try:
+                    self._load_profile_and_settings()
+                except _FakeAuthError:
+                    pass
+                raise _FakeAuthError("Authentication failed") from Exception(EXHAUSTED)
+
+        self.assertIn(gf.LOGIN_REJECTED_MARKER,
+                      _stderr_for(_AuthWrapped(401, EXHAUSTED)).splitlines())
+
+    def test_rate_limited_or_server_error_profile_is_not_a_rejection(self):
+        for status in (429, 503):
+            self.assertNotIn("LOGIN_REJECTED",
+                             _stderr_for(_FakeGarmin(status, EXHAUSTED)))
+
+    def test_no_cached_token(self):
+        self.assertNotIn(
+            "LOGIN_REJECTED",
+            _stderr_for(_FakeGarmin(401, EXHAUSTED, token_loaded=False)))
+
+    def test_every_strategy_rate_limited(self):
+        client = _FakeGarmin(401, "All login strategies rate limited (429).")
+        self.assertNotIn("LOGIN_REJECTED", _stderr_for(client))
+
+    def test_marker_for_a_refused_password_has_the_prefix_go_parses(self):
+        self.assertTrue(gf.LOGIN_REFUSED_MARKER.startswith("LOGIN_REFUSED: "))
+
+    def test_rejected_token_and_refused_password(self):
+        # garminconnect stops at the first strategy that gets a definite
+        # refusal, so its text never says that the strategies are exhausted.
+        for refusal in ("401 Unauthorized (Invalid Username or Password)",
+                        "Widget authentication failed: 'Account Locked'"):
+            with self.subTest(refusal):
+                lines = _stderr_for(_FakeGarmin(401, refusal)).splitlines()
+                self.assertIn(gf.LOGIN_REFUSED_MARKER, lines)
+                self.assertNotIn(gf.LOGIN_REJECTED_MARKER, lines)
+
+    def test_refused_password_without_a_rejected_token(self):
+        refusal = "401 Unauthorized (Invalid Username or Password)"
+        for client in (_FakeGarmin(401, refusal, token_loaded=False),
+                       _FakeGarmin(429, refusal)):
+            self.assertNotIn("LOGIN_REFUSED", _stderr_for(client))
+
+    def test_mfa_requirement_is_not_a_refused_password(self):
+        client = _FakeGarmin(
+            401, "MFA Required but no prompt_mfa mechanism supplied")
+        self.assertNotIn("LOGIN_RE", _stderr_for(client))
+
+    @unittest.skipUnless(importlib.util.find_spec("garminconnect"),
+                         "garminconnect not installed")
+    def test_real_library_rate_limit_then_refused_password(self):
+        # Guards the wording and the stop-at-refusal behaviour against a
+        # version bump: only the login strategies and the network are stubbed.
+        from garminconnect import (
+            Garmin,
+            GarminConnectAuthenticationError,
+            GarminConnectConnectionError,
+            GarminConnectTooManyRequestsError,
+        )
+
+        client = Garmin("a@example.com", "x")
+        inner = client.client
+        inner.connectapi = mock.Mock(side_effect=GarminConnectConnectionError(
+            "API Error 401 x"))
+        inner.load = mock.Mock()
+        limited = mock.Mock(side_effect=GarminConnectTooManyRequestsError("429"))
+        refused = mock.Mock(side_effect=GarminConnectAuthenticationError(
+            "401 Unauthorized (Invalid Username or Password)"))
+        names = [n for n in dir(type(inner))
+                 if n.startswith(("_mobile_login", "_widget", "_portal"))
+                 and "login" in n and "mfa" not in n]
+        self.assertTrue(names, "login strategies were renamed")
+        with contextlib.ExitStack() as stack:
+            for n in names:
+                stack.enter_context(mock.patch.object(
+                    inner, n, limited if "mobile" in n else refused))
+            stack.enter_context(mock.patch("time.sleep"))
+            stderr = _stderr_for(client, GarminConnectAuthenticationError)
+
+        self.assertTrue(limited.called and refused.called)
+        self.assertIn(gf.LOGIN_REFUSED_MARKER, stderr.splitlines())
+
+    def test_original_exception_still_propagates(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(Exception, "Too many login attempts"):
+            gf._login_tolerating_profile(
+                _FakeGarmin(401, EXHAUSTED), "/tokens", _FakeAuthError)
+
+    @unittest.skipUnless(importlib.util.find_spec("garminconnect"),
+                         "garminconnect not installed")
+    def test_real_library_rejected_token_and_exhausted_fallback(self):
+        # Guards the behaviour the fake above imitates against a version bump.
+        from garminconnect import (
+            Garmin,
+            GarminConnectAuthenticationError,
+            GarminConnectConnectionError,
+        )
+
+        client = Garmin("a@example.com", "x")
+        client.client = mock.MagicMock()
+        client.client.di_refresh_token = None
+        client.client.connectapi.side_effect = GarminConnectConnectionError(
+            "API Error 401 x")
+        client.client.login.side_effect = GarminConnectConnectionError(EXHAUSTED)
+
+        with mock.patch("time.sleep"):
+            stderr = _stderr_for(client, GarminConnectAuthenticationError)
+
+        self.assertIn(gf.LOGIN_REJECTED_MARKER, stderr.splitlines())

@@ -28,7 +28,8 @@ import (
 )
 
 // Mailer is the minimal templated-email dependency used by the engine
-// for user-facing notifications (e.g. the EFB consent-required email).
+// for user-facing notifications (e.g. the EFB consent-required email and the
+// Garmin reconnect email).
 // Implemented by *mailer.Mailer in production and a fake in tests; kept
 // narrow here so the sync package doesn't import internal/mailer.
 type Mailer interface {
@@ -43,6 +44,29 @@ const ConsentEmailRateLimit = 7 * 24 * time.Hour
 // v2026.1 track-usage agreement. Linked from the consent-required
 // email and surfaced as the action target there.
 const efbConsentURL = "https://efb.kanu-efb.de/interpretation/usersmap"
+
+// garminRejectedNightsLimit is how many nights Garmin has to reject a user's
+// saved login before we ask them to reconnect. A single rejection can also be
+// Garmin having a bad night.
+const garminRejectedNightsLimit = 3
+
+// garminRejectedMinGap is the minimum time between two counted rejections. The
+// nightly workflow may start the run several times in one night, and those
+// runs must count once.
+const garminRejectedMinGap = 12 * time.Hour
+
+// garminWidespreadMinUsers and garminWidespreadPercent describe a run in which
+// so many logins were rejected that the cause is more likely Garmin than the
+// users. Both have to be reached: the minimum keeps a handful of dead logins in
+// a small run from looking like an outage.
+const (
+	garminWidespreadMinUsers = 5
+	garminWidespreadPercent  = 25
+)
+
+// garminReconnectReason is stored as the user's last Garmin error. It does not
+// blame the password, because the cause is only inferred.
+const garminReconnectReason = "Garmin no longer accepts the saved login, please reconnect"
 
 // SyncEngine orchestrates the per-user sync flow.
 type SyncEngine struct {
@@ -61,9 +85,13 @@ type SyncEngine struct {
 	// rivermap is the optional Rivermap client for trip enrichment. nil if not configured.
 	rivermap *rivermap.Client
 
-	// mailer sends the consent-required notification email. nil disables
-	// the email path (engine still flips the DB flag).
+	// mailer sends the consent-required and Garmin reconnect emails. nil
+	// disables the email path (engine still flips the DB flags).
 	mailer Mailer
+
+	// baseURL is the public URL of this service without a trailing slash,
+	// used for links in emails. Empty disables emails that need such a link.
+	baseURL string
 
 	// nowFunc returns the current time. Overridable in tests so the
 	// 7-day email rate limit can be exercised without sleeping.
@@ -95,11 +123,17 @@ func WithRivermap(c *rivermap.Client) Option {
 }
 
 // WithMailer wires the templated email dispatcher used for user-facing
-// notifications (currently: the EFB consent-required email). When
-// unset the engine still flips the consent_required DB flag but no
-// email is dispatched.
+// notifications (the EFB consent-required and Garmin reconnect emails).
+// When unset the engine still flips the DB flags but no email is
+// dispatched.
 func WithMailer(m Mailer) Option {
 	return func(s *SyncEngine) { s.mailer = m }
+}
+
+// WithBaseURL sets the public URL of this service, which emails link to. When
+// unset no Garmin reconnect email is sent.
+func WithBaseURL(u string) Option {
+	return func(s *SyncEngine) { s.baseURL = strings.TrimRight(u, "/") }
 }
 
 // WithoutSleep removes inter-upload delays. Intended for tests and dev mode.
@@ -251,7 +285,9 @@ func (s *SyncEngine) syncUserReportingLogin(ctx context.Context, userID int64, t
 	syncStart := time.Now()
 
 	// Run the sync and capture results.
-	found, synced, skipped, failed, tripsCreated, loggedIn, syncErr := s.doSync(ctx, userID, runID, log, start, end, syncPrefsFor(user))
+	prefs := syncPrefsFor(user)
+	prefs.NotifyGarminBroken = trigger == "scheduled"
+	found, synced, skipped, failed, tripsCreated, loggedIn, syncErr := s.doSync(ctx, userID, runID, log, start, end, prefs)
 
 	// 8. Determine final status.
 	status := "completed"
@@ -324,6 +360,10 @@ type syncPrefs struct {
 	MatchByName        bool
 	NameKeywords       []string
 	SelectedCategories []string
+	// NotifyGarminBroken is set for scheduled runs: the user is not there to
+	// see the failure, so invalidating their Garmin connection also makes the
+	// reconnect email due.
+	NotifyGarminBroken bool
 }
 
 func syncPrefsFor(user *database.User) syncPrefs {
@@ -374,9 +414,19 @@ func (s *SyncEngine) doSync(ctx context.Context, userID, runID int64, log *slog.
 	if err != nil {
 		// On auth failure: mark credentials invalid.
 		if errors.Is(err, garmin.ErrGarminAuth) || errors.Is(err, garmin.ErrGarminMFARequired) {
-			log.Warn("garmin auth failure, invalidating credentials", "error", err)
-			if invErr := s.db.InvalidateGarminCredentials(userID, err.Error()); invErr != nil {
-				log.Error("failed to invalidate garmin credentials", "error", invErr)
+			// A cancelled run kills the Python process mid-login, and what
+			// it leaves on stderr can read as an authentication failure.
+			if ctx.Err() != nil {
+				log.Warn("garmin auth failure in a cancelled run, keeping credentials", "error", err)
+			} else {
+				log.Warn("garmin auth failure, invalidating credentials", "error", err)
+				invalidate := s.db.InvalidateGarminCredentials
+				if prefs.NotifyGarminBroken {
+					invalidate = s.db.InvalidateGarminCredentialsAndNotify
+				}
+				if invErr := invalidate(userID, err.Error()); invErr != nil {
+					log.Error("failed to invalidate garmin credentials", "error", invErr)
+				}
 			}
 		}
 		return 0, 0, 0, 0, 0, false, fmt.Errorf("sync: list activities: %w", err)
@@ -1343,6 +1393,9 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	// Collect results.
 	type indexedResult struct {
 		result UserSyncResult
+		// garminRejected stays out of UserSyncResult, which is a public
+		// JSON shape.
+		garminRejected bool
 	}
 	results := make(chan indexedResult, len(users))
 
@@ -1367,7 +1420,7 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 				// nightly run and silently abandoning every remaining user.
 				// Containing it here marks just that user failed and lets the
 				// run continue.
-				result, loggedIn := func() (result UserSyncResult, loggedIn bool) {
+				result, loggedIn, garminRejected := func() (result UserSyncResult, loggedIn, garminRejected bool) {
 					result = UserSyncResult{UserID: user.ID, Email: user.Email}
 					defer func() {
 						if rec := recover(); rec != nil {
@@ -1376,11 +1429,13 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							result.Status = "failed"
 							result.Error = fmt.Sprintf("panic: %v", rec)
 							loggedIn = false
+							garminRejected = false
 						}
 					}()
 
 					runID, lgd, syncErr := s.syncUserReportingLogin(ctx, user.ID, "scheduled", SyncOptions{})
 					loggedIn = lgd
+					garminRejected = errors.Is(syncErr, garmin.ErrGarminLoginRejected)
 
 					if syncErr != nil {
 						log.Error("sync failed for user", "error", syncErr, "run_id", runID)
@@ -1422,14 +1477,14 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							}
 						}
 					}
-					return result, loggedIn
+					return result, loggedIn, garminRejected
 				}()
 
 				if onProgress != nil {
 					onProgress(result)
 				}
 
-				results <- indexedResult{result: result}
+				results <- indexedResult{result: result, garminRejected: garminRejected}
 
 				// Pace inter-user EFB logins to stay under the
 				// portal's per-IP rate limit — but only after a user
@@ -1461,7 +1516,14 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	}()
 
 	var totalSynced, totalFailed int
+	// attempted can be lower than len(users) when the run is cancelled.
+	var attempted int
+	var rejected []int64
 	for r := range results {
+		attempted++
+		if r.garminRejected {
+			rejected = append(rejected, r.result.UserID)
+		}
 		if r.result.Status == "failed" {
 			totalFailed++
 		} else {
@@ -1475,12 +1537,106 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 		"failed", totalFailed,
 	)
 
+	// Also after a cancelled run: the rejections it did see are real. The
+	// emails also go out in a run without users, because someone whose email
+	// failed last night is no longer among them.
+	s.applyGarminRejections(rejected, attempted)
+	s.sendDueGarminReconnectEmails()
+
 	// If context was cancelled, report it.
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
 	return nil
+}
+
+// garminRejectionsWidespread reports whether so many of the attempted users had
+// their Garmin login rejected that Garmin itself is the likely cause.
+func garminRejectionsWidespread(rejected, attempted int) bool {
+	return rejected >= garminWidespreadMinUsers && rejected*100 >= attempted*garminWidespreadPercent
+}
+
+// applyGarminRejections counts a rejected night for each of the given users and
+// marks the Garmin connection of those who reached the limit as needing a
+// reconnect, with an email due. attempted is the number of users the run got
+// to. When rejections are widespread nobody is counted, so that a Garmin-side
+// block cannot disconnect many users at once.
+//
+// Database errors are logged and do not stop the remaining users.
+func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) {
+	if garminRejectionsWidespread(len(rejected), attempted) {
+		s.logger.Warn("garmin rejected many saved logins in one run; not counting them",
+			"rejected", len(rejected), "attempted", attempted)
+		return
+	}
+
+	for _, userID := range rejected {
+		log := s.logger.With("user_id", userID)
+
+		count, err := s.db.RecordGarminLoginRejected(userID, s.nowFunc(), garminRejectedMinGap)
+		if err != nil {
+			log.Error("failed to record rejected garmin login", "error", err)
+			continue
+		}
+		if count == 0 {
+			// Already counted within the gap, or the credentials are missing
+			// or no longer valid.
+			continue
+		}
+		log.Info("garmin rejected the saved login", "nights", count, "limit", garminRejectedNightsLimit)
+
+		// At or above rather than equal, so that a failed invalidation is
+		// retried the next night.
+		if count < garminRejectedNightsLimit {
+			continue
+		}
+		if err := s.db.InvalidateGarminCredentialsAndNotify(userID, garminReconnectReason); err != nil {
+			log.Error("failed to invalidate garmin credentials", "error", err)
+			continue
+		}
+		log.Warn("garmin connection marked as needing a reconnect", "nights", count)
+	}
+}
+
+// sendDueGarminReconnectEmails emails every user who still has to be told that
+// their Garmin connection is broken. The due flag is cleared only after a
+// successful send, so a failed one is retried by the next nightly run.
+//
+// Errors are logged and do not stop the remaining users.
+func (s *SyncEngine) sendDueGarminReconnectEmails() {
+	if s.mailer == nil {
+		return
+	}
+
+	users, err := s.db.UsersDueGarminReconnectEmail()
+	if err != nil {
+		s.logger.Error("failed to load users due a garmin reconnect email", "error", err)
+		return
+	}
+	if s.baseURL == "" {
+		if len(users) > 0 {
+			s.logger.Warn("garmin reconnect emails not sent: no base URL configured", "waiting", len(users))
+		}
+		return
+	}
+	for _, user := range users {
+		log := s.logger.With("user_id", user.ID)
+
+		if err := s.mailer.Send(
+			user.Email,
+			i18n.ParseLang(user.PreferredLang),
+			"garmin_reconnect",
+			map[string]any{"SettingsURL": s.baseURL + "/settings/garmin"},
+		); err != nil {
+			log.Error("failed to send garmin reconnect email", "error", err)
+			continue
+		}
+		log.Info("sent garmin reconnect email")
+		if err := s.db.ClearGarminReconnectEmailDue(user.ID); err != nil {
+			log.Error("failed to clear due garmin reconnect email", "error", err)
+		}
+	}
 }
 
 // server5xxRe matches the "status 5XX" pattern in EFB error messages, where

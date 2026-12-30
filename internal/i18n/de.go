@@ -285,7 +285,7 @@ var De = map[string]string{
 	"flash.logged_out":                       "Du wurdest abgemeldet.",
 	"flash.email_password_required":          "E-Mail und Passwort sind erforderlich.",
 	"flash.garmin_invalid":                   "Garmin-Zugangsdaten sind ungültig. Bitte überprüfe sie und versuche es erneut.",
-	"flash.garmin_unavailable":               "Garmin blockiert vorübergehend Verbindungen. Das löst sich normalerweise innerhalb weniger Minuten — bitte versuche es später erneut.",
+	"flash.garmin_unavailable":               "Garmin blockiert vorübergehend Verbindungen. Das löst sich normalerweise innerhalb weniger Minuten — bitte versuche es später erneut. Falls das öfter passiert, prüfe, ob du dich mit derselben E-Mail-Adresse und demselben Passwort auf connect.garmin.com anmelden kannst.",
 	"flash.garmin_mfa_invalid":               "Ungültiger Verifizierungscode. Bitte gib deine Zugangsdaten erneut ein und versuche es noch einmal.",
 	"flash.garmin_mfa_expired":               "Verifizierungssitzung abgelaufen. Bitte gib deine Zugangsdaten erneut ein.",
 	"flash.save_credentials_failed":          "Zugangsdaten konnten nicht gespeichert werden. Bitte versuche es erneut.",
@@ -338,6 +338,13 @@ var De = map[string]string{
 	"email.garmin_upgrade.intro":       "wir haben die Garmin-Integration des EFB Connectors aktualisiert, um eine bessere Kompatibilität mit Garmin Connect sicherzustellen.",
 	"email.garmin_upgrade.body_action": "Deine Verbindung wird beim nächsten Sync automatisch neu aufgebaut. Falls dabei Probleme auftreten, kannst du deine Garmin-Zugangsdaten unter dem folgenden Link neu eingeben:",
 	"email.garmin_upgrade.cta":         "Garmin-Einstellungen öffnen",
+
+	// ── Email: Garmin reconnect required ──
+	"email.garmin_reconnect.subject":     "EFB Connector: Bitte Garmin neu verbinden",
+	"email.garmin_reconnect.body_intro":  "Garmin akzeptiert die im EFB Connector gespeicherte Anmeldung nicht mehr. Deine Aktivitäten werden deshalb zurzeit nicht zu eFB übertragen.",
+	"email.garmin_reconnect.body_action": "Bitte gib deine Garmin-Zugangsdaten in den Einstellungen erneut ein:",
+	"email.garmin_reconnect.cta":         "Garmin neu verbinden",
+	"email.garmin_reconnect.body_outro":  "Danach läuft die nächtliche Synchronisierung wieder, sie erfasst aber nur die letzten Tage. Für ältere Fahrten musst du eventuell eine manuelle Synchronisierung starten: auf dem Dashboard über „Benutzerdefinierten Zeitraum synchronisieren“.",
 
 	// ── Email: feedback notification (admin-facing) ──
 	// Translator note: `email.feedback.subject` (%s) and

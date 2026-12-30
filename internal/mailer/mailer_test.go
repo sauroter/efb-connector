@@ -142,6 +142,40 @@ func TestMailer_GarminUpgrade_RendersSettingsLink(t *testing.T) {
 	}
 }
 
+func TestMailer_GarminReconnect_RendersInBothLanguages(t *testing.T) {
+	cases := []struct {
+		lang        i18n.Lang
+		wantSubject string
+		wantInBody  string
+	}{
+		{i18n.EN, "EFB Connector: Please reconnect Garmin", "Garmin no longer accepts"},
+		{i18n.DE, "EFB Connector: Bitte Garmin neu verbinden", "Garmin akzeptiert die im EFB Connector"},
+	}
+	settingsURL := "https://app.example.com/settings/garmin"
+
+	for _, tc := range cases {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			fs := &fakeSender{}
+			m := newTestMailer(t, fs)
+			if err := m.Send("u@example.com", tc.lang, "garmin_reconnect", map[string]any{"SettingsURL": settingsURL}); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			got := fs.last()
+			if got.Subject != tc.wantSubject {
+				t.Errorf("subject = %q, want %q", got.Subject, tc.wantSubject)
+			}
+			for tag, body := range map[string]string{"html": got.HTML, "text": got.Text} {
+				if !strings.Contains(body, tc.wantInBody) {
+					t.Errorf("%s missing %q in:\n%s", tag, tc.wantInBody, body)
+				}
+				if !strings.Contains(body, settingsURL) {
+					t.Errorf("%s missing settings URL in:\n%s", tag, body)
+				}
+			}
+		})
+	}
+}
+
 func TestMailer_Feedback_FormattedSubjectAndUserContent(t *testing.T) {
 	fs := &fakeSender{}
 	m := newTestMailer(t, fs)
@@ -300,6 +334,7 @@ func TestMailer_AllTemplates_NoUnresolvedKeysOrActions(t *testing.T) {
 		{"magic_link", map[string]any{"Link": "https://example.test/x"}, nil},
 		{"efb_consent", map[string]any{"ConsentURL": "https://example.test/x"}, nil},
 		{"garmin_upgrade", map[string]any{"SettingsURL": "https://example.test/x"}, nil},
+		{"garmin_reconnect", map[string]any{"SettingsURL": "https://example.test/x"}, nil},
 		{
 			"feedback",
 			map[string]any{"UserEmail": "x@example.test", "UserID": int64(1), "Category": "general", "Message": "msg"},

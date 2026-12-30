@@ -286,7 +286,7 @@ var En = map[string]string{
 	"flash.logged_out":                       "You have been logged out.",
 	"flash.email_password_required":          "Email and password are required.",
 	"flash.garmin_invalid":                   "Garmin credentials are invalid. Please check and try again.",
-	"flash.garmin_unavailable":               "Garmin is temporarily blocking connections. This usually resolves within a few minutes — please try again later.",
+	"flash.garmin_unavailable":               "Garmin is temporarily blocking connections. This usually resolves within a few minutes — please try again later. If this keeps happening, check that you can sign in at connect.garmin.com with the same email and password.",
 	"flash.garmin_mfa_invalid":               "Invalid verification code. Please re-enter your credentials and try again.",
 	"flash.garmin_mfa_expired":               "Verification session expired. Please re-enter your credentials.",
 	"flash.save_credentials_failed":          "Failed to save credentials. Please try again.",
@@ -339,6 +339,13 @@ var En = map[string]string{
 	"email.garmin_upgrade.intro":       "We've updated the EFB Connector's Garmin integration to improve compatibility with Garmin Connect.",
 	"email.garmin_upgrade.body_action": "Your connection will be re-established automatically on the next sync. If you experience any issues, you can re-enter your Garmin credentials here:",
 	"email.garmin_upgrade.cta":         "Open Garmin Settings",
+
+	// ── Email: Garmin reconnect required ──
+	"email.garmin_reconnect.subject":     "EFB Connector: Please reconnect Garmin",
+	"email.garmin_reconnect.body_intro":  "Garmin no longer accepts the login saved in EFB Connector. Your activities are not being synced to eFB at the moment.",
+	"email.garmin_reconnect.body_action": "Please enter your Garmin login again in the settings:",
+	"email.garmin_reconnect.cta":         "Reconnect Garmin",
+	"email.garmin_reconnect.body_outro":  "The nightly sync resumes after that, but it only covers the last few days. You may need to start a manual sync for older trips: use \"Sync a custom date range\" on the dashboard.",
 
 	// ── Email: feedback notification (admin-facing) ──
 	// Translator note: `email.feedback.subject` (%s) and

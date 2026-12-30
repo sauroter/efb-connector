@@ -30,11 +30,14 @@ func (d *DB) SaveGarminCredentials(userID int64, email, password string) error {
 		INSERT INTO garmin_credentials (user_id, email_encrypted, password_encrypted, is_valid, last_error, updated_at)
 		VALUES (?, ?, ?, 1, NULL, datetime('now'))
 		ON CONFLICT(user_id) DO UPDATE SET
-			email_encrypted    = excluded.email_encrypted,
-			password_encrypted = excluded.password_encrypted,
-			is_valid           = 1,
-			last_error         = NULL,
-			updated_at         = datetime('now')
+			email_encrypted      = excluded.email_encrypted,
+			password_encrypted   = excluded.password_encrypted,
+			is_valid             = 1,
+			last_error           = NULL,
+			login_rejected_count = 0,
+			login_rejected_at    = NULL,
+			reconnect_email_due  = 0,
+			updated_at           = datetime('now')
 	`, userID, encEmail, encPass)
 	if err != nil {
 		return fmt.Errorf("database: save garmin credentials for user %d: %w", userID, err)
@@ -92,17 +95,103 @@ func (d *DB) InvalidateGarminCredentials(userID int64, errMsg string) error {
 	return nil
 }
 
-// RevalidateGarminCredentials clears the is_valid=0 flag (e.g. after a
-// successful sync). The conditional WHERE makes it a no-op when already valid,
-// so the engine can call it on every successful run without spurious writes.
+// InvalidateGarminCredentialsAndNotify does what InvalidateGarminCredentials
+// does and also notes that userID has to be emailed about it. Both happen in one
+// statement: nothing syncs an invalid connection again, so an email that is not
+// noted together with the invalidation would never be sent.
+func (d *DB) InvalidateGarminCredentialsAndNotify(userID int64, errMsg string) error {
+	_, err := d.db.Exec(`
+		UPDATE garmin_credentials
+		   SET is_valid = 0, last_error = ?, reconnect_email_due = 1,
+		       updated_at = datetime('now')
+		 WHERE user_id = ?
+	`, errMsg, userID)
+	if err != nil {
+		return fmt.Errorf("database: invalidate garmin credentials and notify user %d: %w", userID, err)
+	}
+	return nil
+}
+
+// RecordGarminLoginRejected counts a rejection of userID's saved Garmin login
+// observed at time at, and returns the new count. It returns 0 without counting
+// when the last counted rejection is less than minGap before at, or when the
+// user has no valid credentials.
+func (d *DB) RecordGarminLoginRejected(userID int64, at time.Time, minGap time.Duration) (count int, err error) {
+	const layout = "2006-01-02 15:04:05"
+	err = d.db.QueryRow(`
+		UPDATE garmin_credentials
+		   SET login_rejected_count = login_rejected_count + 1,
+		       login_rejected_at    = ?,
+		       updated_at           = datetime('now')
+		 WHERE user_id = ? AND is_valid = 1
+		   AND (login_rejected_at IS NULL OR login_rejected_at <= ?)
+		RETURNING login_rejected_count
+	`, at.UTC().Format(layout), userID, at.Add(-minGap).UTC().Format(layout)).Scan(&count)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("database: record garmin login rejected for user %d: %w", userID, err)
+	}
+	return count, nil
+}
+
+// RevalidateGarminCredentials clears the is_valid=0 flag, the count of rejected
+// logins and a pending reconnect email (e.g. after a successful sync). A pending
+// email implies is_valid=0, but a counted user is still valid, hence the second
+// half of the condition. The conditional WHERE makes it a no-op when there is
+// nothing to clear, so the engine can call it on every successful run without
+// spurious writes.
 func (d *DB) RevalidateGarminCredentials(userID int64) error {
 	_, err := d.db.Exec(`
 		UPDATE garmin_credentials
-		   SET is_valid = 1, last_error = NULL, updated_at = datetime('now')
-		 WHERE user_id = ? AND is_valid = 0
+		   SET is_valid = 1, last_error = NULL,
+		       login_rejected_count = 0, login_rejected_at = NULL,
+		       reconnect_email_due = 0,
+		       updated_at = datetime('now')
+		 WHERE user_id = ? AND (is_valid = 0 OR login_rejected_count > 0)
 	`, userID)
 	if err != nil {
 		return fmt.Errorf("database: revalidate garmin credentials for user %d: %w", userID, err)
+	}
+	return nil
+}
+
+// UsersDueGarminReconnectEmail returns the active, sync-enabled users who still
+// have to be emailed about their broken Garmin connection.
+func (d *DB) UsersDueGarminReconnectEmail() ([]User, error) {
+	rows, err := d.db.Query(`
+		SELECT u.id, u.email, u.created_at, u.updated_at, u.is_active, u.sync_enabled, u.sync_days, u.auto_create_trips, u.enrich_trips, u.setup_completed, u.preferred_lang, u.match_by_name, u.selected_activity_types, u.name_keywords
+		  FROM users u
+		  JOIN garmin_credentials gc ON gc.user_id = u.id
+		 WHERE u.is_active = 1 AND u.sync_enabled = 1
+		   AND gc.is_valid = 0 AND gc.reconnect_email_due = 1
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("database: users due garmin reconnect email: %w", err)
+	}
+	defer rows.Close()
+
+	var users []User
+	for rows.Next() {
+		u, err := d.scanUserRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, *u)
+	}
+	return users, rows.Err()
+}
+
+// ClearGarminReconnectEmailDue notes that userID has been emailed.
+func (d *DB) ClearGarminReconnectEmailDue(userID int64) error {
+	_, err := d.db.Exec(`
+		UPDATE garmin_credentials
+		   SET reconnect_email_due = 0, updated_at = datetime('now')
+		 WHERE user_id = ?
+	`, userID)
+	if err != nil {
+		return fmt.Errorf("database: clear garmin reconnect email due for user %d: %w", userID, err)
 	}
 	return nil
 }
