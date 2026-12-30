@@ -659,10 +659,10 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 			t.Fatalf("InvalidateGarminCredentials: %v", err)
 		}
 	}
-	mark := func(t *testing.T, db *DB, userID int64) {
+	invalidateAndNotify := func(t *testing.T, db *DB, userID int64) {
 		t.Helper()
-		if err := db.MarkGarminReconnectEmailDue(userID); err != nil {
-			t.Fatalf("MarkGarminReconnectEmailDue: %v", err)
+		if err := db.InvalidateGarminCredentialsAndNotify(userID, "rejected"); err != nil {
+			t.Fatalf("InvalidateGarminCredentialsAndNotify: %v", err)
 		}
 	}
 	wantDue := func(t *testing.T, db *DB, when string, want ...int64) {
@@ -680,22 +680,19 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 		}
 	}
 
-	t.Run("valid connection is not marked", func(t *testing.T) {
+	t.Run("plain invalidation makes no email due", func(t *testing.T) {
 		db, id := setup(t)
-		mark(t, db, id)
-		wantDue(t, db, "after marking")
-		// The list hides valid connections, so only invalidating shows
-		// whether the flag was stored.
 		invalidate(t, db, id)
-		wantDue(t, db, "after a later invalidation")
+		wantDue(t, db, "after invalidating")
 	})
 
 	t.Run("invalid connection is due until cleared", func(t *testing.T) {
 		db, id := setup(t)
-		invalidate(t, db, id)
-		wantDue(t, db, "before marking")
-		mark(t, db, id)
-		wantDue(t, db, "after marking", id)
+		invalidateAndNotify(t, db, id)
+		if valid, err := db.GetGarminCredentialsValid(id); err != nil || valid {
+			t.Fatalf("valid = %v, err = %v, want invalid", valid, err)
+		}
+		wantDue(t, db, "after invalidating", id)
 		if err := db.ClearGarminReconnectEmailDue(id); err != nil {
 			t.Fatalf("ClearGarminReconnectEmailDue: %v", err)
 		}
@@ -712,9 +709,8 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 	} {
 		t.Run(name+" withdraws the email", func(t *testing.T) {
 			db, id := setup(t)
-			invalidate(t, db, id)
-			mark(t, db, id)
-			wantDue(t, db, "after marking", id)
+			invalidateAndNotify(t, db, id)
+			wantDue(t, db, "after invalidating", id)
 			if err := reconnect(db, id); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
@@ -731,8 +727,7 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 	} {
 		t.Run(name+" is not listed", func(t *testing.T) {
 			db, id := setup(t)
-			invalidate(t, db, id)
-			mark(t, db, id)
+			invalidateAndNotify(t, db, id)
 			wantDue(t, db, "before the change", id)
 			if _, err := db.db.Exec(update, id); err != nil {
 				t.Fatalf("update user: %v", err)

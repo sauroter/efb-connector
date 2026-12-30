@@ -285,7 +285,9 @@ func (s *SyncEngine) syncUserReportingLogin(ctx context.Context, userID int64, t
 	syncStart := time.Now()
 
 	// Run the sync and capture results.
-	found, synced, skipped, failed, tripsCreated, loggedIn, syncErr := s.doSync(ctx, userID, runID, log, start, end, syncPrefsFor(user))
+	prefs := syncPrefsFor(user)
+	prefs.NotifyGarminBroken = trigger == "scheduled"
+	found, synced, skipped, failed, tripsCreated, loggedIn, syncErr := s.doSync(ctx, userID, runID, log, start, end, prefs)
 
 	// 8. Determine final status.
 	status := "completed"
@@ -358,6 +360,10 @@ type syncPrefs struct {
 	MatchByName        bool
 	NameKeywords       []string
 	SelectedCategories []string
+	// NotifyGarminBroken is set for scheduled runs: the user is not there to
+	// see the failure, so invalidating their Garmin connection also makes the
+	// reconnect email due.
+	NotifyGarminBroken bool
 }
 
 func syncPrefsFor(user *database.User) syncPrefs {
@@ -414,7 +420,11 @@ func (s *SyncEngine) doSync(ctx context.Context, userID, runID int64, log *slog.
 				log.Warn("garmin auth failure in a cancelled run, keeping credentials", "error", err)
 			} else {
 				log.Warn("garmin auth failure, invalidating credentials", "error", err)
-				if invErr := s.db.InvalidateGarminCredentials(userID, err.Error()); invErr != nil {
+				invalidate := s.db.InvalidateGarminCredentials
+				if prefs.NotifyGarminBroken {
+					invalidate = s.db.InvalidateGarminCredentialsAndNotify
+				}
+				if invErr := invalidate(userID, err.Error()); invErr != nil {
 					log.Error("failed to invalidate garmin credentials", "error", invErr)
 				}
 			}
@@ -1427,16 +1437,6 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 					loggedIn = lgd
 					garminRejected = errors.Is(syncErr, garmin.ErrGarminLoginRejected)
 
-					// doSync has just marked the connection invalid. Note the
-					// email now rather than at the end of the run: after a
-					// restart in between, no later run would sync this user
-					// and notice.
-					if errors.Is(syncErr, garmin.ErrGarminAuth) || errors.Is(syncErr, garmin.ErrGarminMFARequired) {
-						if err := s.db.MarkGarminReconnectEmailDue(user.ID); err != nil {
-							log.Error("failed to mark garmin reconnect email as due", "error", err)
-						}
-					}
-
 					if syncErr != nil {
 						log.Error("sync failed for user", "error", syncErr, "run_id", runID)
 						result.Status = "failed"
@@ -1591,14 +1591,11 @@ func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) {
 		if count < garminRejectedNightsLimit {
 			continue
 		}
-		if err := s.db.InvalidateGarminCredentials(userID, garminReconnectReason); err != nil {
+		if err := s.db.InvalidateGarminCredentialsAndNotify(userID, garminReconnectReason); err != nil {
 			log.Error("failed to invalidate garmin credentials", "error", err)
 			continue
 		}
 		log.Warn("garmin connection marked as needing a reconnect", "nights", count)
-		if err := s.db.MarkGarminReconnectEmailDue(userID); err != nil {
-			log.Error("failed to mark garmin reconnect email as due", "error", err)
-		}
 	}
 }
 

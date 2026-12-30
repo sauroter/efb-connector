@@ -3020,9 +3020,14 @@ type garminNights struct {
 
 func newGarminNights(t *testing.T) *garminNights {
 	t.Helper()
+	return newGarminNightsOn(t, openTestDB(t))
+}
+
+func newGarminNightsOn(t *testing.T, db *database.DB) *garminNights {
+	t.Helper()
 	n := &garminNights{
 		t:      t,
-		db:     openTestDB(t),
+		db:     db,
 		gp:     &mockGarminProvider{},
 		mailer: &fakeMailer{},
 		now:    time.Date(2026, 4, 28, 3, 0, 0, 0, time.UTC),
@@ -3359,6 +3364,50 @@ func TestSyncUsers_MarksReconnectEmailDueDuringRun(t *testing.T) {
 	}
 	if len(due) != 1 || due[0].ID != user.ID {
 		t.Errorf("due users when the user's sync finished = %v, want only user %d", due, user.ID)
+	}
+}
+
+// Nothing syncs an invalid connection again, so an email that is not noted in
+// the same write as the invalidation is lost if the server stops in between.
+// The trigger refuses any write that leaves that gap.
+func TestSyncUsers_InvalidatesAndNotesEmailInOneWrite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		listErr error
+		nights  int
+	}{
+		"refused login":        {garmin.ErrGarminAuth, 1},
+		"MFA required":         {garmin.ErrGarminMFARequired, 1},
+		"third rejected night": {errGarminRejected, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "x.db")
+			db, err := database.Open(path, testKey)
+			if err != nil {
+				t.Fatalf("Open DB: %v", err)
+			}
+			t.Cleanup(func() { db.Close() })
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatalf("sql.Open: %v", err)
+			}
+			_, err = raw.Exec(`
+				CREATE TRIGGER no_silent_invalidation
+				BEFORE UPDATE ON garmin_credentials
+				WHEN OLD.is_valid = 1 AND NEW.is_valid = 0 AND NEW.reconnect_email_due = 0
+				BEGIN SELECT RAISE(ABORT, 'invalidated without an email due'); END`)
+			raw.Close()
+			if err != nil {
+				t.Fatalf("create trigger: %v", err)
+			}
+
+			n := newGarminNightsOn(t, db)
+			user := setupUser(t, db)
+			for range tc.nights {
+				n.night(tc.listErr)
+			}
+			n.wantValid(user.ID, false, "after the last night")
+			n.wantEmails(1, "after the last night")
+		})
 	}
 }
 

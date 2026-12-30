@@ -95,6 +95,23 @@ func (d *DB) InvalidateGarminCredentials(userID int64, errMsg string) error {
 	return nil
 }
 
+// InvalidateGarminCredentialsAndNotify does what InvalidateGarminCredentials
+// does and also notes that userID has to be emailed about it. Both happen in one
+// statement: nothing syncs an invalid connection again, so an email that is not
+// noted together with the invalidation would never be sent.
+func (d *DB) InvalidateGarminCredentialsAndNotify(userID int64, errMsg string) error {
+	_, err := d.db.Exec(`
+		UPDATE garmin_credentials
+		   SET is_valid = 0, last_error = ?, reconnect_email_due = 1,
+		       updated_at = datetime('now')
+		 WHERE user_id = ?
+	`, errMsg, userID)
+	if err != nil {
+		return fmt.Errorf("database: invalidate garmin credentials and notify user %d: %w", userID, err)
+	}
+	return nil
+}
+
 // RecordGarminLoginRejected counts a rejection of userID's saved Garmin login
 // observed at time at, and returns the new count. It returns 0 without counting
 // when the last counted rejection is less than minGap before at, or when the
@@ -136,21 +153,6 @@ func (d *DB) RevalidateGarminCredentials(userID int64) error {
 	`, userID)
 	if err != nil {
 		return fmt.Errorf("database: revalidate garmin credentials for user %d: %w", userID, err)
-	}
-	return nil
-}
-
-// MarkGarminReconnectEmailDue notes that userID has to be emailed about their
-// broken Garmin connection. It does nothing when the connection is valid, so a
-// user who reconnected in the meantime is not emailed.
-func (d *DB) MarkGarminReconnectEmailDue(userID int64) error {
-	_, err := d.db.Exec(`
-		UPDATE garmin_credentials
-		   SET reconnect_email_due = 1, updated_at = datetime('now')
-		 WHERE user_id = ? AND is_valid = 0
-	`, userID)
-	if err != nil {
-		return fmt.Errorf("database: mark garmin reconnect email due for user %d: %w", userID, err)
 	}
 	return nil
 }
