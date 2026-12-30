@@ -23,7 +23,16 @@ The issue leaves these open. Each has a default below; change them before work s
 | 5 | Accept Fly's inexact start time | GitHub was inexact too: with cron `0 0 * * *`, the last 12 runs started between 02:41 and 10:29 UTC and took 10–35 min. |
 | 6 | Update the scheduler with a script, not on every release | It changes rarely, and `fly deploy` on the main app does not touch it. |
 
-**Fallback:** if Task 1 shows that scheduled machines are unsuitable, run the same image permanently under Supercronic with a fixed cron time. Tasks 2–4 are unaffected.
+**Constraint: free solutions only.** A scheduled machine that runs about 20 minutes a day costs so little that it is free in practice. An always-on Supercronic machine (about $2.19/month) is ruled out.
+
+**Fallback:** if Task 1 shows that scheduled machines are unsuitable, keep the job on GitHub without a `schedule` trigger and have a free external cron service start it through `workflow_dispatch`. Check that service's limits and token handling first. Tasks 2–4 are unaffected.
+
+## How Fly's scheduled machines behave
+
+- The daily cycle counts from machine creation ([Fly announcement, 2022](https://community.fly.io/t/new-feature-scheduled-machines/7398)), and the first run starts at creation. **Create the machine at about 02:00 UTC**, the hour the sync should run.
+- If the host lacks memory at the scheduled time, the machine [does not start](https://community.fly.io/t/scheduled-machine-not-starting-insufficient-memory/14088). No retry is documented, so the missed-run alert is essential, not optional.
+- A scheduled machine [cannot be started by hand](https://community.fly.io/t/restart-start-scheduled-machine/23755). Recover a missed night with the Manual Sync workflow.
+- `schedule` cannot be set in `fly.toml`, so the deploy script owns it.
 
 ## Global Constraints
 
@@ -85,7 +94,7 @@ fly machine update <id> -a efb-sched-spike --env X=1 --skip-start --yes
 | Does an exit code of 1 cause a restart? | No, one log line per cycle |
 | Does `--skip-start` avoid a run? | No log line at update time |
 | Does the schedule survive the update? | Later runs still happen, with `probe=two` |
-| When do runs fire relative to creation? | Any; if they follow the creation time, Task 7 creates the machine at the wanted hour |
+| Do runs still follow the creation time? | Yes, within minutes of the same point in each hour |
 | Does the update shift the cycle? | Any; if it does, run the deploy script only at the wanted hour |
 
 If secrets or the schedule fail, use the fallback. If only the update misbehaves, make Task 5's script destroy and recreate the machine.
@@ -325,7 +334,7 @@ Remove `schedule` and the `headroom-alert` job, and rename the workflow to `Manu
 - [ ] **Step 2: Update the docs**
 
 - `CLAUDE.md`, `agends.md`: the "cron `POST`s" sentence, `cmd/nightly-sync` in the architecture list, and the new variables, marked as scheduler-only
-- `infrastructure/README.md`: a "Nightly scheduler" section covering first deploy, updates, logs, rotating `INTERNAL_SECRET` in both apps **and** GitHub, manual runs, and what each alert means
+- `infrastructure/README.md`: a "Nightly scheduler" section covering first deploy, updates, logs, rotating `INTERNAL_SECRET` in both apps **and** GitHub, recovering a missed night with the Manual Sync workflow, and what each alert means
 - `README.md`: the cap is 180 min, not 120
 - `fly.toml`, `handlers_internal.go`: comments that name the GitHub Action or daily-sync workflow
 
@@ -340,7 +349,7 @@ Until the merge, GitHub's schedule stays active as a backup. If both fire, the s
 
 - [ ] **Step 1:** Create both Healthchecks.io checks (period 1 day, grace 6 h, email on) and fill in `secrets.sh`.
 
-- [ ] **Step 2: A run completes, and an interrupted run is re-kicked.** Choose a quiet time at least 6 h after the last sync, so that there are users left to process. If Task 1 showed that runs follow the creation time, create the machine at the hour the nightly run should happen (about 02:00 UTC).
+- [ ] **Step 2: A run completes, and an interrupted run is re-kicked.** Choose a quiet time at least 6 h after the last sync, so that there are users left to process. Create it at about 02:00 UTC, because later runs follow the creation time.
 
 ```bash
 source infrastructure/secrets.sh && ./infrastructure/deploy-scheduler.sh
