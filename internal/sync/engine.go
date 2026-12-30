@@ -1377,9 +1377,9 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	// Collect results.
 	type indexedResult struct {
 		result UserSyncResult
-		// err is the sync error, nil after a panic. It stays out of
-		// UserSyncResult, which is a public JSON shape.
-		err error
+		// garminRejected stays out of UserSyncResult, which is a public
+		// JSON shape.
+		garminRejected bool
 	}
 	results := make(chan indexedResult, len(users))
 
@@ -1404,7 +1404,7 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 				// nightly run and silently abandoning every remaining user.
 				// Containing it here marks just that user failed and lets the
 				// run continue.
-				result, loggedIn, syncErr := func() (result UserSyncResult, loggedIn bool, syncErr error) {
+				result, loggedIn, garminRejected := func() (result UserSyncResult, loggedIn, garminRejected bool) {
 					result = UserSyncResult{UserID: user.ID, Email: user.Email}
 					defer func() {
 						if rec := recover(); rec != nil {
@@ -1413,12 +1413,23 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							result.Status = "failed"
 							result.Error = fmt.Sprintf("panic: %v", rec)
 							loggedIn = false
-							syncErr = nil
+							garminRejected = false
 						}
 					}()
 
-					var runID int64
-					runID, loggedIn, syncErr = s.syncUserReportingLogin(ctx, user.ID, "scheduled", SyncOptions{})
+					runID, lgd, syncErr := s.syncUserReportingLogin(ctx, user.ID, "scheduled", SyncOptions{})
+					loggedIn = lgd
+					garminRejected = errors.Is(syncErr, garmin.ErrGarminLoginRejected)
+
+					// doSync has just marked the connection invalid. Note the
+					// email now rather than at the end of the run: after a
+					// restart in between, no later run would sync this user
+					// and notice.
+					if errors.Is(syncErr, garmin.ErrGarminAuth) || errors.Is(syncErr, garmin.ErrGarminMFARequired) {
+						if err := s.db.MarkGarminReconnectEmailDue(user.ID); err != nil {
+							log.Error("failed to mark garmin reconnect email as due", "error", err)
+						}
+					}
 
 					if syncErr != nil {
 						log.Error("sync failed for user", "error", syncErr, "run_id", runID)
@@ -1460,14 +1471,14 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 							}
 						}
 					}
-					return result, loggedIn, syncErr
+					return result, loggedIn, garminRejected
 				}()
 
 				if onProgress != nil {
 					onProgress(result)
 				}
 
-				results <- indexedResult{result: result, err: syncErr}
+				results <- indexedResult{result: result, garminRejected: garminRejected}
 
 				// Pace inter-user EFB logins to stay under the
 				// portal's per-IP rate limit — but only after a user
@@ -1501,16 +1512,11 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	var totalSynced, totalFailed int
 	// attempted can be lower than len(users) when the run is cancelled.
 	var attempted int
-	// rejected are the users whose saved login may be dead; broken are those
-	// whose connection doSync has already marked invalid.
-	var rejected, broken []int64
+	var rejected []int64
 	for r := range results {
 		attempted++
-		switch {
-		case errors.Is(r.err, garmin.ErrGarminLoginRejected):
+		if r.garminRejected {
 			rejected = append(rejected, r.result.UserID)
-		case errors.Is(r.err, garmin.ErrGarminAuth), errors.Is(r.err, garmin.ErrGarminMFARequired):
-			broken = append(broken, r.result.UserID)
 		}
 		if r.result.Status == "failed" {
 			totalFailed++
@@ -1528,12 +1534,7 @@ func (s *SyncEngine) SyncUsers(ctx context.Context, users []database.User, worke
 	// Also after a cancelled run: the rejections it did see are real. The
 	// emails also go out in a run without users, because someone whose email
 	// failed last night is no longer among them.
-	broken = append(broken, s.applyGarminRejections(rejected, attempted)...)
-	for _, userID := range broken {
-		if err := s.db.MarkGarminReconnectEmailDue(userID); err != nil {
-			s.logger.Error("failed to mark garmin reconnect email as due", "user_id", userID, "error", err)
-		}
-	}
+	s.applyGarminRejections(rejected, attempted)
 	s.sendDueGarminReconnectEmails()
 
 	// If context was cancelled, report it.
@@ -1552,16 +1553,16 @@ func garminRejectionsWidespread(rejected, attempted int) bool {
 
 // applyGarminRejections counts a rejected night for each of the given users and
 // marks the Garmin connection of those who reached the limit as needing a
-// reconnect. attempted is the number of users the run got to. When rejections
-// are widespread nobody is counted, so that a Garmin-side block cannot
-// disconnect many users at once. It returns the users it marked.
+// reconnect, with an email due. attempted is the number of users the run got
+// to. When rejections are widespread nobody is counted, so that a Garmin-side
+// block cannot disconnect many users at once.
 //
 // Database errors are logged and do not stop the remaining users.
-func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) (flagged []int64) {
+func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) {
 	if garminRejectionsWidespread(len(rejected), attempted) {
 		s.logger.Warn("garmin rejected many saved logins in one run; not counting them",
 			"rejected", len(rejected), "attempted", attempted)
-		return nil
+		return
 	}
 
 	for _, userID := range rejected {
@@ -1589,9 +1590,10 @@ func (s *SyncEngine) applyGarminRejections(rejected []int64, attempted int) (fla
 			continue
 		}
 		log.Warn("garmin connection marked as needing a reconnect", "nights", count)
-		flagged = append(flagged, userID)
+		if err := s.db.MarkGarminReconnectEmailDue(userID); err != nil {
+			log.Error("failed to mark garmin reconnect email as due", "error", err)
+		}
 	}
-	return flagged
 }
 
 // sendDueGarminReconnectEmails emails every user who still has to be told that

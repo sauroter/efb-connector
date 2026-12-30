@@ -3275,6 +3275,30 @@ func TestSyncUsers_EmailsOnDefinitiveGarminFailure(t *testing.T) {
 	}
 }
 
+// The server can restart in the middle of a run. The next run no longer syncs a
+// user whose connection is already invalid, so the email has to be noted before
+// the run moves on.
+func TestSyncUsers_MarksReconnectEmailDueDuringRun(t *testing.T) {
+	n := newGarminNights(t)
+	user := setupUser(t, n.db)
+	n.gp.listErr = garmin.ErrGarminAuth
+
+	var due []database.User
+	var dueErr error
+	err := n.engine.SyncUsers(context.Background(), []database.User{*user}, 1, func(UserSyncResult) {
+		due, dueErr = n.db.UsersDueGarminReconnectEmail()
+	})
+	if err != nil {
+		t.Fatalf("SyncUsers: %v", err)
+	}
+	if dueErr != nil {
+		t.Fatalf("UsersDueGarminReconnectEmail: %v", dueErr)
+	}
+	if len(due) != 1 || due[0].ID != user.ID {
+		t.Errorf("due users when the user's sync finished = %v, want only user %d", due, user.ID)
+	}
+}
+
 // By the time of the retry the user is no longer syncable, so the run that
 // repeats the email has no users to sync.
 func TestSyncUsers_RetriesReconnectEmailAfterSendFailure(t *testing.T) {

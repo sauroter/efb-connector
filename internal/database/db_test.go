@@ -737,15 +737,21 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 		})
 	}
 
-	t.Run("user with sync disabled is not listed", func(t *testing.T) {
-		db, id := setup(t)
-		invalidate(t, db, id)
-		mark(t, db, id)
-		if _, err := db.db.Exec(`UPDATE users SET sync_enabled = 0 WHERE id = ?`, id); err != nil {
-			t.Fatalf("disable sync: %v", err)
-		}
-		wantDue(t, db, "with sync disabled")
-	})
+	for name, update := range map[string]string{
+		"user with sync disabled": `UPDATE users SET sync_enabled = 0 WHERE id = ?`,
+		"inactive user":           `UPDATE users SET is_active = 0 WHERE id = ?`,
+	} {
+		t.Run(name+" is not listed", func(t *testing.T) {
+			db, id := setup(t)
+			invalidate(t, db, id)
+			mark(t, db, id)
+			wantDue(t, db, "before the change", id)
+			if _, err := db.db.Exec(update, id); err != nil {
+				t.Fatalf("update user: %v", err)
+			}
+			wantDue(t, db, "after the change")
+		})
+	}
 }
 
 func TestEFBCredentials_Revalidate(t *testing.T) {
