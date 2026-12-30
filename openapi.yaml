@@ -756,7 +756,8 @@ paths:
       summary: Save Garmin credentials
       description: |
         Validates credentials against Garmin Connect, then encrypts and stores them.
-        Handles MFA errors.
+        When Garmin asks for an MFA code, redirects to /settings/garmin/mfa
+        without storing anything.
       operationId: postGarminSettings
       security:
         - sessionCookie: []
@@ -778,7 +779,9 @@ paths:
               required: [email, password, csrf_token]
       responses:
         "303":
-          description: Redirect to /dashboard on success or /settings/garmin on error
+          description: >-
+            Redirect to /dashboard on success, /settings/garmin/mfa when a code
+            is needed, or /settings/garmin on error
         "400":
           description: Missing required fields
 
@@ -806,8 +809,9 @@ paths:
       summary: Submit Garmin MFA code
       description: |
         Completes the MFA verification started during credential validation.
-        On success, marks credentials as valid and redirects to /dashboard.
-        On failure, redirects to /settings/garmin with an error flash.
+        On success, stores the credentials and redirects to /dashboard.
+        On failure, leaves any existing connection unchanged and redirects to
+        /settings/garmin with an error flash.
       operationId: postGarminMFA
       security:
         - sessionCookie: []

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -28,9 +30,9 @@ type MFASession struct {
 	stdout        *bufio.Scanner
 	stderr        bytes.Buffer
 	created       time.Time
-	tmpTokenDir   string // temp dir with decrypted tokens (empty if encryption disabled)
-	realTokenDir  string // permanent token store for re-encryption
-	encryptionKey []byte // AES key for re-encryption (nil if disabled)
+	creds         GarminCredentials // as submitted; the store at TokenStorePath is written only on success
+	tmpTokenDir   string            // temp token store the subprocess writes new tokens to
+	encryptionKey []byte            // AES key for the permanent store (nil if disabled)
 }
 
 // PythonGarminProvider implements GarminProvider by shelling out to the
@@ -98,7 +100,7 @@ func (p *PythonGarminProvider) Close() {
 }
 
 // terminate kills the session's subprocess, reaps it and removes its
-// decrypted token dir. Callers remove the session from the map first and
+// temp token dir. Callers remove the session from the map first and
 // call this outside mfaSessionsMu: Wait can block, and holding the lock
 // across it would stall every other user's MFA request.
 func (s *MFASession) terminate() {
@@ -487,29 +489,20 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 	// Cancel any existing MFA session for this user.
 	p.cancelMFASession(userID)
 
-	// ── Token encryption: decrypt existing tokens to a temp dir ──
-
-	tokenStoreForSubprocess := creds.TokenStorePath
-	useEncryption := creds.TokenStorePath != "" && p.encryptionKey != nil
-
-	var tmpTokenDir string
-	cleanupTmpDir := true // deferred cleanup; set false when MFA session takes ownership
-	if useEncryption {
-		var err error
-		tmpTokenDir, err = makeTokenTempDir()
-		if err != nil {
-			return "", fmt.Errorf("garmin: create temp token dir: %w", err)
-		}
-		defer func() {
-			if cleanupTmpDir && tmpTokenDir != "" {
-				os.RemoveAll(tmpTokenDir)
-			}
-		}()
-
-		decryptTokenStore(p.encryptionKey, creds.TokenStorePath, tmpTokenDir)
-		cleanupLegacyTokens(creds.TokenStorePath)
-		tokenStoreForSubprocess = tmpTokenDir
+	// The token store starts empty: garminconnect prefers a cached token
+	// over the password, so seeding it with the stored tokens would leave
+	// the submitted password untested. New tokens reach the real store only
+	// through promoteTokens, so a failed attempt leaves the old ones alone.
+	tmpTokenDir, err := makeTokenTempDir()
+	if err != nil {
+		return "", fmt.Errorf("garmin: create temp token dir: %w", err)
 	}
+	cleanupTmpDir := true // deferred cleanup; set false when MFA session takes ownership
+	defer func() {
+		if cleanupTmpDir {
+			os.RemoveAll(tmpTokenDir)
+		}
+	}()
 
 	// ── Build and start the subprocess ──
 
@@ -558,7 +551,7 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 	credsJSON, err := json.Marshal(stdinCreds{
 		Email:      creds.Email,
 		Password:   creds.Password,
-		TokenStore: tokenStoreForSubprocess,
+		TokenStore: tmpTokenDir,
 	})
 	if err != nil {
 		killAndWait()
@@ -592,20 +585,17 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 		// Credentials valid, no MFA. Wait for process to exit.
 		_ = cmd.Wait()
 
-		// Re-encrypt tokens if needed (tmpTokenDir cleaned up by defer).
-		if useEncryption {
-			encryptTokenStore(p.encryptionKey, tmpTokenDir, creds.TokenStorePath)
+		if err := promoteTokens(p.encryptionKey, tmpTokenDir, creds.TokenStorePath); err != nil {
+			return "", err
 		}
 		return "ok", nil
 
 	case "needs_mfa":
 		// MFA session takes ownership of tmpTokenDir — prevent deferred cleanup.
 		cleanupTmpDir = false
-		if useEncryption {
-			session.tmpTokenDir = tmpTokenDir
-			session.realTokenDir = creds.TokenStorePath
-			session.encryptionKey = p.encryptionKey
-		}
+		session.creds = creds
+		session.tmpTokenDir = tmpTokenDir
+		session.encryptionKey = p.encryptionKey
 		p.mfaSessionsMu.Lock()
 		if p.closed {
 			p.mfaSessionsMu.Unlock()
@@ -633,22 +623,20 @@ func (p *PythonGarminProvider) ValidateWithMFA(
 }
 
 // CompleteMFA sends the MFA code to a previously started validate-mfa
-// subprocess and returns nil on success.
-func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
+// subprocess and, on success, returns the credentials that session was
+// started with.
+func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) (GarminCredentials, error) {
+	var none GarminCredentials
 	p.mfaSessionsMu.Lock()
 	session, ok := p.mfaSessions[userID]
 	delete(p.mfaSessions, userID)
 	p.mfaSessionsMu.Unlock()
 
 	if !ok {
-		return fmt.Errorf("garmin: no MFA session for user %d", userID)
+		return none, fmt.Errorf("garmin: no MFA session for user %d", userID)
 	}
 
-	defer func() {
-		if session.tmpTokenDir != "" {
-			os.RemoveAll(session.tmpTokenDir)
-		}
-	}()
+	defer os.RemoveAll(session.tmpTokenDir)
 
 	// Write the MFA code to stdin and close it.
 	mfaJSON, _ := json.Marshal(map[string]string{"mfa_code": code})
@@ -658,18 +646,18 @@ func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
 	if writeErr != nil {
 		_ = session.cmd.Process.Kill()
 		_ = session.cmd.Wait()
-		return fmt.Errorf("garmin: write MFA code: %w", writeErr)
+		return none, fmt.Errorf("garmin: write MFA code: %w", writeErr)
 	}
 
 	// Read the response.
 	if ok, reason := session.scanLine(context.Background(), p.mfaReadTimeout); !ok {
 		_ = session.cmd.Wait()
 		if reason != nil {
-			return reason
+			return none, reason
 		}
 		// No "mfa" in this text: classifyError matches it as a keyword,
 		// and only stderr should decide the class here.
-		return classifyError(
+		return none, classifyError(
 			context.TODO(),
 			fmt.Errorf("garmin: validate subprocess exited without answering the code"),
 			session.stderr.String(),
@@ -680,26 +668,24 @@ func (p *PythonGarminProvider) CompleteMFA(userID int64, code string) error {
 	if err := json.Unmarshal(session.stdout.Bytes(), &resp); err != nil {
 		_ = session.cmd.Process.Kill()
 		_ = session.cmd.Wait()
-		return fmt.Errorf("garmin: parse MFA response: %w", err)
+		return none, fmt.Errorf("garmin: parse MFA response: %w", err)
 	}
 
 	// Wait for the process to finish.
 	_ = session.cmd.Wait()
 
 	if resp.Status != "ok" {
-		return classifyError(
+		return none, classifyError(
 			context.TODO(),
 			fmt.Errorf("garmin: MFA verification failed: %s", resp.Message),
 			session.stderr.String(),
 		)
 	}
 
-	// Re-encrypt tokens from the temp dir back to the real tokenstore.
-	if session.tmpTokenDir != "" && session.encryptionKey != nil {
-		encryptTokenStore(session.encryptionKey, session.tmpTokenDir, session.realTokenDir)
+	if err := promoteTokens(session.encryptionKey, session.tmpTokenDir, session.creds.TokenStorePath); err != nil {
+		return none, err
 	}
-
-	return nil
+	return session.creds, nil
 }
 
 // cancelMFASession kills and cleans up any existing MFA session for the user.
@@ -888,25 +874,67 @@ func encryptTokenStore(key []byte, srcDir, dstDir string) {
 				"file", name, "error", err)
 			continue
 		}
-		// Atomic write: write to temp file then rename to prevent corruption
-		// if the process crashes mid-write.
-		encPath := filepath.Join(dstDir, name+".enc")
-		tmpPath := encPath + ".tmp"
-		if err := os.WriteFile(tmpPath, encrypted, 0600); err != nil {
+		if err := writeFileAtomic(filepath.Join(dstDir, name+".enc"), encrypted); err != nil {
 			slog.Warn("garmin: failed to write encrypted token file",
 				"file", name+".enc", "error", err)
-			os.Remove(tmpPath)
-			continue
-		}
-		if err := os.Rename(tmpPath, encPath); err != nil {
-			slog.Warn("garmin: failed to rename encrypted token file",
-				"file", name+".enc", "error", err)
-			os.Remove(tmpPath)
 			continue
 		}
 		// Remove any plaintext copy from the real tokenstore.
 		os.Remove(filepath.Join(dstDir, name))
 	}
+}
+
+// promoteTokens moves the tokens of a successful interactive validation from
+// srcDir into the real token store dstDir, encrypted when key is set. Unlike
+// encryptTokenStore it fails loudly: the user must not be told the setup
+// worked when nothing was stored. Errors wrap ErrGarminUnavailable, as the
+// credentials themselves were accepted. An empty dstDir stores nothing.
+func promoteTokens(key []byte, srcDir, dstDir string) error {
+	if dstDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dstDir, 0700); err != nil {
+		return fmt.Errorf("%w: create token store dir: %w", ErrGarminUnavailable, err)
+	}
+
+	for _, name := range tokenFileNames {
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			return fmt.Errorf("%w: read new token file: %w", ErrGarminUnavailable, err)
+		}
+		target := filepath.Join(dstDir, name)
+		if key != nil {
+			if data, err = crypto.Encrypt(data, key); err != nil {
+				return fmt.Errorf("%w: encrypt token file: %w", ErrGarminUnavailable, err)
+			}
+			target += ".enc"
+		}
+		if err := writeFileAtomic(target, data); err != nil {
+			return fmt.Errorf("%w: store token file: %w", ErrGarminUnavailable, err)
+		}
+		if key != nil {
+			// Never leave a plaintext copy next to the encrypted one.
+			if err := os.Remove(filepath.Join(dstDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("%w: remove plaintext token file: %w", ErrGarminUnavailable, err)
+			}
+		}
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to path with mode 0600 through a temp file and
+// a rename, so a crash mid-write cannot corrupt an existing file.
+func writeFileAtomic(path string, data []byte) error {
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // classifyError maps subprocess errors and stderr messages to typed sentinel

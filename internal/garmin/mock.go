@@ -37,8 +37,8 @@ type MockGarminProvider struct {
 	// MFAErr, if set, is returned by CompleteMFA.
 	MFAErr error
 
-	// mfaPending tracks users with pending MFA sessions.
-	mfaPending map[int64]bool
+	// mfaPending holds the submitted credentials of pending MFA sessions.
+	mfaPending map[int64]GarminCredentials
 
 	// LastOpts is the ListOptions value passed to the most recent
 	// ListActivities call. Lets tests assert on per-call preferences
@@ -96,37 +96,35 @@ func (m *MockGarminProvider) ValidateCredentials(_ context.Context, _ GarminCred
 	return m.ValidateErr
 }
 
-func (m *MockGarminProvider) ValidateWithMFA(_ context.Context, userID int64, _ GarminCredentials) (string, error) {
+func (m *MockGarminProvider) ValidateWithMFA(_ context.Context, userID int64, creds GarminCredentials) (string, error) {
 	if m.ValidateErr != nil {
 		return "", m.ValidateErr
 	}
 	if m.SimulateMFA {
 		if m.mfaPending == nil {
-			m.mfaPending = make(map[int64]bool)
+			m.mfaPending = make(map[int64]GarminCredentials)
 		}
-		m.mfaPending[userID] = true
+		m.mfaPending[userID] = creds
 		return "needs_mfa", nil
 	}
 	return "ok", nil
 }
 
-func (m *MockGarminProvider) CompleteMFA(userID int64, _ string) error {
-	if m.mfaPending == nil || !m.mfaPending[userID] {
-		return fmt.Errorf("garmin: no MFA session for user %d", userID)
-	}
-	if m.MFAErr != nil {
-		delete(m.mfaPending, userID)
-		return m.MFAErr
+func (m *MockGarminProvider) CompleteMFA(userID int64, _ string) (GarminCredentials, error) {
+	creds, ok := m.mfaPending[userID]
+	if !ok {
+		return GarminCredentials{}, fmt.Errorf("garmin: no MFA session for user %d", userID)
 	}
 	delete(m.mfaPending, userID)
-	return nil
+	if m.MFAErr != nil {
+		return GarminCredentials{}, m.MFAErr
+	}
+	return creds, nil
 }
 
 func (m *MockGarminProvider) HasMFASession(userID int64) bool {
-	if m.mfaPending == nil {
-		return false
-	}
-	return m.mfaPending[userID]
+	_, ok := m.mfaPending[userID]
+	return ok
 }
 
 func defaultActivities() []Activity {
