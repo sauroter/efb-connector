@@ -604,15 +604,6 @@ func TestRecordGarminLoginRejected_ResetBySuccessOrReconnect(t *testing.T) {
 				t.Fatalf("SaveGarminCredentials: %v", err)
 			}
 		}},
-		{"SaveGarminCredentialsPendingMFA", func(t *testing.T, db *DB, userID int64) {
-			if err := db.SaveGarminCredentialsPendingMFA(userID, "e@g.com", "new", "MFA verification pending"); err != nil {
-				t.Fatalf("SaveGarminCredentialsPendingMFA: %v", err)
-			}
-			// The MFA handler revalidates once the code is accepted.
-			if err := db.RevalidateGarminCredentials(userID); err != nil {
-				t.Fatalf("RevalidateGarminCredentials: %v", err)
-			}
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -717,9 +708,6 @@ func TestGarminReconnectEmailDue(t *testing.T) {
 		},
 		"SaveGarminCredentials": func(db *DB, id int64) error {
 			return db.SaveGarminCredentials(id, "e@g.com", "new")
-		},
-		"SaveGarminCredentialsPendingMFA": func(db *DB, id int64) error {
-			return db.SaveGarminCredentialsPendingMFA(id, "e@g.com", "new", "MFA verification pending")
 		},
 	} {
 		t.Run(name+" withdraws the email", func(t *testing.T) {
@@ -1889,49 +1877,32 @@ func itoa(i int) string {
 	return string(b[bp:])
 }
 
-// Pending-MFA credentials must be stored invalid in one write, and a later
-// plain save (MFA completed, or re-entered without MFA) must make them valid.
-func TestSaveGarminCredentialsPendingMFA(t *testing.T) {
+// Saving credentials again must clear an earlier invalidation.
+func TestSaveGarminCredentials_ClearsInvalidation(t *testing.T) {
 	db := openTestDB(t)
-	u, err := db.CreateUser("mfa@example.com")
+	u, err := db.CreateUser("resave@example.com")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-
-	// Start from valid credentials so the pending save has to flip them.
 	if err := db.SaveGarminCredentials(u.ID, "old@example.com", "old"); err != nil {
 		t.Fatalf("SaveGarminCredentials: %v", err)
 	}
-	if err := db.SaveGarminCredentialsPendingMFA(u.ID, "g@example.com", "pw", "MFA verification pending"); err != nil {
-		t.Fatalf("SaveGarminCredentialsPendingMFA: %v", err)
+	if err := db.InvalidateGarminCredentials(u.ID, "bad password"); err != nil {
+		t.Fatalf("InvalidateGarminCredentials: %v", err)
+	}
+	if err := db.SaveGarminCredentials(u.ID, "g@example.com", "pw"); err != nil {
+		t.Fatalf("SaveGarminCredentials: %v", err)
 	}
 
 	valid, err := db.GetGarminCredentialsValid(u.ID)
 	if err != nil {
 		t.Fatalf("GetGarminCredentialsValid: %v", err)
 	}
-	if valid {
-		t.Error("pending-MFA credentials are marked valid")
-	}
-	email, pass, err := db.GetGarminCredentials(u.ID)
-	if err != nil {
-		t.Fatalf("GetGarminCredentials: %v", err)
-	}
-	if email != "g@example.com" || pass != "pw" {
-		t.Errorf("stored = %q/%q, want the pending credentials", email, pass)
-	}
-	if got := garminLastError(t, db, u.ID); !got.Valid || got.String != "MFA verification pending" {
-		t.Errorf("last_error = %+v, want the pending reason", got)
-	}
-
-	if err := db.SaveGarminCredentials(u.ID, "g@example.com", "pw"); err != nil {
-		t.Fatalf("SaveGarminCredentials: %v", err)
-	}
-	if valid, _ := db.GetGarminCredentialsValid(u.ID); !valid {
-		t.Error("plain save after pending-MFA did not mark credentials valid")
+	if !valid {
+		t.Error("save did not mark invalidated credentials valid")
 	}
 	if got := garminLastError(t, db, u.ID); got.Valid {
-		t.Errorf("last_error = %q after plain save, want NULL", got.String)
+		t.Errorf("last_error = %q after save, want NULL", got.String)
 	}
 }
 

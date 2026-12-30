@@ -52,7 +52,8 @@ func (s *Server) handleGarminSettingsForm(w http.ResponseWriter, r *http.Request
 const garminMFAWriteBudget = garmin.MFAReadTimeout + 30*time.Second
 
 // handleGarminSettingsSave validates Garmin credentials via the GarminProvider,
-// encrypts them, and stores them in the database.
+// encrypts them, and stores them in the database. When Garmin asks for MFA,
+// nothing is stored until handleGarminMFASubmit succeeds.
 func (s *Server) handleGarminSettingsSave(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.UserFromContext(r.Context())
 	if !ok {
@@ -97,15 +98,6 @@ func (s *Server) handleGarminSettingsSave(w http.ResponseWriter, r *http.Request
 	}
 
 	if status == "needs_mfa" {
-		// Save credentials (not yet valid) so they persist across the
-		// redirect to the MFA form.  They'll be marked valid once MFA
-		// completes.
-		if err := s.db.SaveGarminCredentialsPendingMFA(userID, email, password, "MFA verification pending"); err != nil {
-			s.logger.Error("failed to save garmin credentials", "user_id", userID, "error", err)
-			setFlash(w, "flash.save_credentials_failed")
-			http.Redirect(w, r, "/settings/garmin", http.StatusSeeOther)
-			return
-		}
 		http.Redirect(w, r, "/settings/garmin/mfa", http.StatusSeeOther)
 		return
 	}
@@ -143,7 +135,8 @@ func (s *Server) handleGarminMFA(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleGarminMFASubmit completes the MFA verification.
+// handleGarminMFASubmit completes the MFA verification and stores the
+// credentials it was started with.
 func (s *Server) handleGarminMFASubmit(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.UserFromContext(r.Context())
 	if !ok {
@@ -164,10 +157,12 @@ func (s *Server) handleGarminMFASubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.extendWriteDeadline(w, garminMFAWriteBudget)
-	if err := s.garmin.CompleteMFA(userID, code); err != nil {
+	creds, err := s.garmin.CompleteMFA(userID, code)
+	if err != nil {
 		s.logger.Warn("garmin MFA verification failed", "user_id", userID, "error", err)
 		if errors.Is(err, garmin.ErrGarminUnavailable) {
-			// Garmin never answered: the code may well have been right.
+			// Garmin never answered, or the new tokens could not be stored:
+			// the code may well have been right.
 			setFlash(w, "flash.garmin_unavailable")
 		} else {
 			setFlash(w, "flash.garmin_mfa_invalid")
@@ -177,9 +172,8 @@ func (s *Server) handleGarminMFASubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mark credentials as valid (they were saved with is_valid=0 before MFA).
-	if err := s.db.RevalidateGarminCredentials(userID); err != nil {
-		s.logger.Error("failed to mark garmin credentials valid after MFA", "user_id", userID, "error", err)
+	if err := s.db.SaveGarminCredentials(userID, creds.Email, creds.Password); err != nil {
+		s.logger.Error("failed to save garmin credentials after MFA", "user_id", userID, "error", err)
 		setFlash(w, "flash.save_credentials_failed")
 		http.Redirect(w, r, "/settings/garmin", http.StatusSeeOther)
 		return

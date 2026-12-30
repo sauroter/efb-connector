@@ -16,18 +16,6 @@ import (
 // SaveGarminCredentials encrypts email and password with the DB key and upserts
 // a row in garmin_credentials for userID, marked valid.
 func (d *DB) SaveGarminCredentials(userID int64, email, password string) error {
-	return d.saveGarminCredentials(userID, email, password, true, nil)
-}
-
-// SaveGarminCredentialsPendingMFA stores credentials that passed the password
-// check but still await an MFA code: persisted (so they survive the redirect
-// to the MFA form) yet marked invalid with reason as last_error. One statement,
-// so a failure can never leave them stored-and-valid before MFA completed.
-func (d *DB) SaveGarminCredentialsPendingMFA(userID int64, email, password, reason string) error {
-	return d.saveGarminCredentials(userID, email, password, false, &reason)
-}
-
-func (d *DB) saveGarminCredentials(userID int64, email, password string, valid bool, lastError *string) error {
 	encEmail, err := crypto.Encrypt([]byte(email), d.encryptionKey)
 	if err != nil {
 		return fmt.Errorf("database: encrypt garmin email: %w", err)
@@ -38,23 +26,19 @@ func (d *DB) saveGarminCredentials(userID int64, email, password string, valid b
 		return fmt.Errorf("database: encrypt garmin password: %w", err)
 	}
 
-	isValid := 0
-	if valid {
-		isValid = 1
-	}
 	_, err = d.db.Exec(`
 		INSERT INTO garmin_credentials (user_id, email_encrypted, password_encrypted, is_valid, last_error, updated_at)
-		VALUES (?, ?, ?, ?, ?, datetime('now'))
+		VALUES (?, ?, ?, 1, NULL, datetime('now'))
 		ON CONFLICT(user_id) DO UPDATE SET
 			email_encrypted      = excluded.email_encrypted,
 			password_encrypted   = excluded.password_encrypted,
-			is_valid             = excluded.is_valid,
-			last_error           = excluded.last_error,
+			is_valid             = 1,
+			last_error           = NULL,
 			login_rejected_count = 0,
 			login_rejected_at    = NULL,
 			reconnect_email_due  = 0,
 			updated_at           = datetime('now')
-	`, userID, encEmail, encPass, isValid, lastError)
+	`, userID, encEmail, encPass)
 	if err != nil {
 		return fmt.Errorf("database: save garmin credentials for user %d: %w", userID, err)
 	}
@@ -136,10 +120,11 @@ func (d *DB) RecordGarminLoginRejected(userID int64, at time.Time, minGap time.D
 }
 
 // RevalidateGarminCredentials clears the is_valid=0 flag, the count of rejected
-// logins and a pending reconnect email (e.g. after MFA or a successful sync). A
-// pending email implies is_valid=0, but a counted user is still valid, hence the second half of the condition. The conditional WHERE
-// makes it a no-op when there is nothing to clear, so the engine can call it on
-// every successful run without spurious writes.
+// logins and a pending reconnect email (e.g. after a successful sync). A pending
+// email implies is_valid=0, but a counted user is still valid, hence the second
+// half of the condition. The conditional WHERE makes it a no-op when there is
+// nothing to clear, so the engine can call it on every successful run without
+// spurious writes.
 func (d *DB) RevalidateGarminCredentials(userID int64) error {
 	_, err := d.db.Exec(`
 		UPDATE garmin_credentials

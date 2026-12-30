@@ -99,8 +99,8 @@ func (m *mockGarminProvider) ValidateWithMFA(_ context.Context, _ int64, _ garmi
 	return "ok", m.validateErr
 }
 
-func (m *mockGarminProvider) CompleteMFA(_ int64, _ string) error {
-	return nil
+func (m *mockGarminProvider) CompleteMFA(_ int64, _ string) (garmin.GarminCredentials, error) {
+	return garmin.GarminCredentials{}, nil
 }
 
 func (m *mockGarminProvider) HasMFASession(_ int64) bool {
