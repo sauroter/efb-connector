@@ -948,7 +948,7 @@ func classifyError(ctx context.Context, err error, stderr string) error {
 	// The script's own verdict comes before the keyword checks: the same
 	// stderr also carries the rate-limit text of the failed fallback. It stays
 	// an "unavailable" error so that nothing disconnects a user on one night.
-	if hasLoginRejectedMarker(stderr) {
+	if hasMarkerLine(stderr, "LOGIN_REJECTED: ") {
 		return fmt.Errorf("%w: %w: %s", ErrGarminLoginRejected, ErrGarminUnavailable, stderr)
 	}
 	// Check both stderr and the error message for keywords.
@@ -964,6 +964,12 @@ func classifyError(ctx context.Context, err error, stderr string) error {
 		strings.Contains(combined, "too many") ||
 		strings.Contains(combined, "strategies exhausted") ||
 		strings.Contains(combined, "strategies rate limited") {
+		// One strategy was rate limited, but a later one had the password
+		// refused. Without a rate limit in the way, a refusal is an
+		// ErrGarminAuth below; here it counts as a rejected night.
+		if hasMarkerLine(stderr, "LOGIN_REFUSED: ") {
+			return fmt.Errorf("%w: %w: %s", ErrGarminLoginRejected, ErrGarminUnavailable, stderr)
+		}
 		return fmt.Errorf("%w: %s", ErrGarminUnavailable, combined)
 	}
 	if strings.Contains(combined, "authentication") ||
@@ -993,12 +999,12 @@ func classifyError(ctx context.Context, err error, stderr string) error {
 	return fmt.Errorf("garmin: subprocess error: %w (no stderr, parent context still alive)", err)
 }
 
-// hasLoginRejectedMarker reports whether the script printed its
-// LOGIN_REJECTED line. As in parseListDiagnostics, the marker must start a
-// line, so a traceback that merely quotes it does not count.
-func hasLoginRejectedMarker(stderr string) bool {
+// hasMarkerLine reports whether the script printed a line starting with marker.
+// As in parseListDiagnostics, the marker must start a line, so a traceback that
+// merely quotes it does not count.
+func hasMarkerLine(stderr, marker string) bool {
 	for _, line := range strings.Split(stderr, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "LOGIN_REJECTED: ") {
+		if strings.HasPrefix(strings.TrimSpace(line), marker) {
 			return true
 		}
 	}

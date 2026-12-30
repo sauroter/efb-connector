@@ -10,6 +10,8 @@
 
 **Spec:** GitHub issue #86 (`gh issue view 86`), plus the user email requested during plan review (Task 5)
 
+> **Changed after this plan was written:** `MarkGarminReconnectEmailDue` was replaced by `InvalidateGarminCredentialsAndNotify`, which saves the broken connection and the due email in one update. A second marker, `LOGIN_REFUSED:`, covers a refused password hidden by an earlier 429. `CLAUDE.md` describes the final behaviour.
+
 ## Global Constraints
 
 - #85 must be merged before this is merged or deployed; implementation can happen earlier, in a draft PR. Until then, a user prompted to reconnect cannot repair a dead token through the settings form.

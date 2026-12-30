@@ -1175,7 +1175,10 @@ sys.stdin.readline()
 }
 
 func TestClassifyError_LoginRejected(t *testing.T) {
-	const marker = "LOGIN_REJECTED: cached token refused and fallback sign-in exhausted"
+	const (
+		marker  = "LOGIN_REJECTED: cached token refused and fallback sign-in exhausted"
+		refused = "LOGIN_REFUSED: cached token refused and password not accepted"
+	)
 
 	tests := []struct {
 		name            string
@@ -1198,6 +1201,13 @@ func TestClassifyError_LoginRejected(t *testing.T) {
 		{
 			name:            "marker ahead of the MFA keyword",
 			stderr:          marker + "\nError connecting to Garmin: MFA challenge",
+			wantRejected:    true,
+			wantUnavailable: true,
+		},
+		{
+			// Nothing else in this output tells the refusal from a rate limit.
+			name:            "refused password hidden by an earlier rate limit",
+			stderr:          "mobile+cffi returned 429\n" + refused + "\nError connecting to Garmin: 401 Unauthorized (Invalid Username or Password)",
 			wantRejected:    true,
 			wantUnavailable: true,
 		},

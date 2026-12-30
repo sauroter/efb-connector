@@ -343,6 +343,25 @@ LOGIN_REJECTED_MARKER = (
 )
 
 
+# Printed when a cached token was refused and Garmin then said outright that the
+# password is wrong. classifyError() needs it only when an earlier strategy's
+# 429 is in the same output and hides the refusal. Same rule as above: none of
+# its keywords in this text.
+LOGIN_REFUSED_MARKER = (
+    "LOGIN_REFUSED: cached token refused and password not accepted"
+)
+
+
+def _password_refused(exc):
+    """True when garminconnect stopped at a definite credential refusal."""
+    return any(
+        text in str(current).lower()
+        for current in _exception_chain(exc)
+        for text in ("invalid username or password",
+                     "widget authentication failed")
+    )
+
+
 def _fallback_exhausted(exc):
     """True when garminconnect tried every login strategy and none worked.
 
@@ -428,7 +447,8 @@ def _login_tolerating_profile(client, tokenstore, auth_error_cls):
     has already completed when those fire, so the client remains usable.
 
     Prints LOGIN_REJECTED_MARKER to stderr when login raises after the cached
-    token was refused and the fallback sign-in ran out of strategies."""
+    token was refused and the fallback sign-in ran out of strategies, or
+    LOGIN_REFUSED_MARKER when Garmin refused the password outright."""
     state = _install_profile_tolerance(client, auth_error_cls)
     try:
         client.login(tokenstore=tokenstore)
@@ -437,6 +457,8 @@ def _login_tolerating_profile(client, tokenstore, auth_error_cls):
         # as different exception types depending on the last strategy's error.
         if state.token_rejected and _fallback_exhausted(e):
             print(LOGIN_REJECTED_MARKER, file=sys.stderr)
+        elif state.token_rejected and _password_refused(e):
+            print(LOGIN_REFUSED_MARKER, file=sys.stderr)
         if not (isinstance(e, auth_error_cls) and _is_optional_profile_error(e)):
             raise
         print(
